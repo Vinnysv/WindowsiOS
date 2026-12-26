@@ -21,7 +21,7 @@ for source in ("host/enter.S","tests/harness.S","tests/bench_programs.S","tests/
     # Preprocess the common assembler macros, then convert Mach-O external
     # labels and page relocations to the ELF spelling. Instructions are unchanged.
     text=subprocess.check_output(["clang","-E","-P","-x","assembler-with-cpp",source],text=True)
-    text=re.sub(r'(?<!\w)_(?=[\\a-zA-Z])','',text)
+    text=re.sub(r'(?<![\w)])_(?=[\\a-zA-Z])','',text)
     text=re.sub(r'(\w+)@PAGEOFF',r':lo12:\1',text).replace("@PAGE","")
     (out/Path(source).name).write_text(text)
 
@@ -56,7 +56,6 @@ END terrain
 test=Path("tests/test_bench.c").read_text()
 test=test.replace('DECLARE_PROGRAM(bench_calls);','DECLARE_PROGRAM(terrain);\nDECLARE_PROGRAM(bench_calls);')
 test=test.replace('TEST_PROGRAM(bench_loop),','TEST_PROGRAM(bench_loop), TEST_PROGRAM(terrain),')
-test=test.replace('int main(void) {','int main(void) {')
 test=test.replace('m.chain = 1;', '''m.chain = 1;
     if(getenv("HV_GROUPS"))hv_knob[HV_K_GROUPS]=atoi(getenv("HV_GROUPS"));
     if(getenv("HV_SUPERBLOCKS"))hv_knob[HV_K_SUPERBLOCKS]=atoi(getenv("HV_SUPERBLOCKS"));''')
