@@ -229,6 +229,36 @@ static bool installTest() {
     return ok;
 }
 
+static BOOL CALLBACK windowOfProcess(HWND window, LPARAM argument) {
+    auto process=reinterpret_cast<PROCESS_INFORMATION*>(argument);
+    DWORD id=0;
+    GetWindowThreadProcessId(window,&id);
+    if(id!=process->dwProcessId || !IsWindowVisible(window)) return TRUE;
+    PostMessageW(window,WM_CLOSE,0,0);
+    return FALSE;
+}
+static void launchWindowsApp() {
+    wchar_t dir[MAX_PATH];
+    if(!GetSystemDirectoryW(dir,MAX_PATH)) {fail("winver_start"); return;}
+    auto exe=wstring(dir)+L"\\winver.exe";
+    STARTUPINFOW si={}; si.cb=sizeof(si);
+    si.dwFlags=STARTF_USESHOWWINDOW; si.wShowWindow=SW_SHOWNOACTIVATE;
+    PROCESS_INFORMATION proc={};
+    double t=now();
+    if(!CreateProcessW(exe.c_str(),nullptr,nullptr,nullptr,FALSE,0,nullptr,nullptr,&si,&proc)) {
+        fail("winver_start"); return;
+    }
+    bool seen=false;
+    while(now()-t<6 && WaitForSingleObject(proc.hProcess,0)==WAIT_TIMEOUT) {
+        if(!EnumWindows(windowOfProcess,reinterpret_cast<LPARAM>(&proc))) { seen=true; break; }
+        Sleep(5);
+    }
+    if(seen) record("winver_first_window",(now()-t)*1000,"ms");
+    else fail("winver_start");
+    if(WaitForSingleObject(proc.hProcess,500)==WAIT_TIMEOUT) TerminateProcess(proc.hProcess,1);
+    CloseHandle(proc.hThread); CloseHandle(proc.hProcess);
+}
+
 static bool graphicsTest() {
     ID3D11Device* device=nullptr;
     D3D_FEATURE_LEVEL level;
@@ -398,14 +428,22 @@ static bool exportResults(Http& http,const wstring &name) {
 }
 
 int main(int argc,char** argv) {
+    string focus;
     for(int i=1;i<argc;++i) {
         if(!strcmp(argv[i],"--probe")) return probe();
         if(!strcmp(argv[i],"--deep")) deep=true;
         else if(!strcmp(argv[i],"--internet")) online=true;
         else if(!strcmp(argv[i],"--unattended")) unattended=true;
         else if(!strcmp(argv[i],"--host")) host=true;
+        else if(!strcmp(argv[i],"--only") && i+1<argc) {
+            focus=argv[++i];
+            if(focus!="cpu" && focus!="ram" && focus!="disk" && focus!="graphics"
+               && focus!="install" && focus!="network") return 2;
+        }
         else return 2;
     }
+    if(!focus.empty() && (deep||online)) return 2;
+    auto doTest=[&](const char *name){return focus.empty()||focus==name;};
 #ifndef __aarch64__
     if(!host) {puts("PC build for functional checks only. Use --host.");return 2;}
 #endif
@@ -430,10 +468,11 @@ int main(int argc,char** argv) {
     results=_wfopen(resultPath.c_str(),L"wb");
     if(!results) {puts("Cannot write to BenchResults");RemoveDirectoryW(tempdir.c_str());return 2;}
     fprintf(results,"sample,metric,value,unit\n");
-    puts("\nWindows iOS | QuickBench 1.0");
+    puts("\nWindows iOS | QuickBench 1.1");
     info("mode",online?"internet":deep?"deep":"quick");
     info("platform",host?"PC validation only":"Windows ARM64 guest");
-    info("benchmark","1.0");
+    info("benchmark","1.1");
+    info("focus",focus.empty()?"all":focus);
     MEMORYSTATUSEX m={}; m.dwLength=sizeof(m);
     if(GlobalMemoryStatusEx(&m)) {
         record("ram_total",double(m.ullTotalPhys)/MiB,"MiB");
@@ -448,19 +487,26 @@ int main(int argc,char** argv) {
     int samples=deep&&!online?3:1;
     if(online) internetTest();
     else {
-        sink=tile(1);
+        if(doTest("cpu")) sink=tile(1);
         for(int i=1;i<=samples;++i) {
             trial=i;
             printf("\nPass %d/%d\n",i,samples);
-            cpu(1,"cpu_single"); cpu(workers,"cpu_parallel");
-            memoryTest();
-            if(!diskTest()) fail("disk_unbuffered");
-            puts("  Unpacking and launching a portable app...");
-            if(!installTest()) fail("install_or_start");
-            puts("  Checking 3D support and drawing terrain...");
-            if(!graphicsTest()) fail("OpenGL_draw");
-            puts("  Testing the local Windows iOS shared folder...");
-            if(!networkTest(local)) fail("shared_transfer");
+            if(doTest("cpu")) { cpu(1,"cpu_single"); cpu(workers,"cpu_parallel"); }
+            if(doTest("ram")) memoryTest();
+            if(doTest("disk") && !diskTest()) fail("disk_unbuffered");
+            if(doTest("install")) {
+                puts("  Timing Windows About and a portable install...");
+                launchWindowsApp();
+                if(!installTest()) fail("install_or_start");
+            }
+            if(doTest("graphics")) {
+                puts("  Checking 3D support and drawing terrain...");
+                if(!graphicsTest()) fail("OpenGL_draw");
+            }
+            if(doTest("network")) {
+                puts("  Testing the local Windows iOS shared folder...");
+                if(!networkTest(local)) fail("shared_transfer");
+            }
         }
         if(deep) {
             trial=-1;

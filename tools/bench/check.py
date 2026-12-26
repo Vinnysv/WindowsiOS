@@ -39,6 +39,8 @@ class Shared(BaseHTTPRequestHandler):
 with HTTPServer(("127.0.0.1", 18767), Shared) as server:
     threading.Thread(target=server.serve_forever, daemon=True).start()
     args = [str(work / "HostTest.exe"), "--host", "--unattended", *sys.argv[1:]]
+    if "--touch" in args:
+        args = [str(work / "HostTouch.exe"), "--smoke"]
     task = subprocess.run(args, cwd=work, timeout=150)
     server.shutdown()
     assert len(items) == 1
@@ -49,9 +51,15 @@ with HTTPServer(("127.0.0.1", 18767), Shared) as server:
     for sample in (["0"] if "--internet" in args else ["1","2","3","-1"] if "--deep" in args else ["1"]):
         scores = {r["metric"]:r["value"] for r in rows if r["sample"] == sample}
         expected = ["HTTPS_download_with_setup"] if "--internet" in args else [
-            "cpu_single", "cpu_parallel", "ram_copy", "ram_dependent_read", "portable_install",
+            "cpu_single", "cpu_parallel", "ram_copy", "ram_dependent_read", "portable_install", "winver_first_window",
             "first_start_load_assets", "repeat_start_load_assets", "disk_seq_write_flush", "disk_seq_read",
             "disk_4k_write_p95", "disk_4k_read_p95", "GL_320x180", "shared_to_guest", "guest_to_shared", "shared_HEAD_median"]
+        if "--only" in args:
+            key = sys.argv[sys.argv.index("--only")+1]
+            expected=[{"cpu":"cpu_single","ram":"ram_copy","disk":"disk_seq_read","graphics":"GL_320x180",
+                       "network":"guest_to_shared","install":"winver_first_window"}[key]]
+        if "--touch" in sys.argv:
+            expected=["cpu_single","cpu_parallel"]
         assert all(float(scores[k]) > 0 for k in expected), scores
     assert task.returncode == 0
     print("All requested PC functional checks passed. These are not phone results.")

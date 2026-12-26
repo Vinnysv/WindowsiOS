@@ -35,3 +35,8 @@ for target in (["x86_64", "aarch64"] if options.host else ["aarch64"]):
     machine = struct.unpack_from("<H", data, struct.unpack_from("<I", data, 60)[0]+4)[0]
     assert machine == (0xaa64 if target == "aarch64" else 0x8664)
     print(exe, hex(machine), len(data))
+    ui = out / ("TouchBench.exe" if target == "aarch64" else "HostTouch.exe")
+    subprocess.run([compiler, "-std=c++17", "-O2", "-static", "-Wall", "-Wextra", "-Werror",
+                    "-Wl,--no-insert-timestamp", "-mwindows", "-municode", root / "touch.cpp",
+                    "-o", ui, "-lgdi32"], check=True)
+    print(ui, ui.stat().st_size)

@@ -21,9 +21,9 @@ if __name__ == "__main__":
     args = p.parse_args()
     a, first = read(args.baseline)
     b, second = read(args.candidate)
-    for field in ("platform","mode","benchmark","logical_cpus","ram_total","screen_width","screen_height"):
-        if a[field] != b[field]:
-            p.error(f"Different {field} values ({a[field]} vs {b[field]}). Match settings first.")
+    for field in ("platform","mode","benchmark","focus","logical_cpus","ram_total","screen_width","screen_height"):
+        if a.get(field) != b.get(field):
+            p.error(f"Different {field} values ({a.get(field)} vs {b.get(field)}). Match settings first.")
     print(a["platform"], a["mode"], "   Positive gain means faster.")
     for key in ["OpenGL_renderer","OpenGL_version","GL_pixel_format","D3D11_hardware_device"]:
         if a.get(key) != b.get(key):
