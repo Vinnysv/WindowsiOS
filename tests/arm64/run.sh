@@ -10,6 +10,7 @@ fi
 ulimit -s 65536
 ulimit -c 0
 python3 tests/arm64/prepare.py
+python3 tests/arm64/extra_cases.py
 b=build/armtest
 flags=("${cross[@]}" -D_GNU_SOURCE -Itests/arm64 -Icore -Ihost -Itests "-I$b" -O2 -g -pthread -march=armv8.4-a -std=gnu11 -Wno-format)
 objs=()
@@ -24,6 +25,7 @@ for suite in jit mem mmu exc bench; do
     src="tests/test_$suite.c"
     asm=()
     if [[ $suite == bench ]]; then src="$b/test_bench.c"; fi
+    if [[ $suite == mem ]]; then src="$b/test_mem.c"; fi
     if [[ $suite != mmu ]]; then asm=("$b/${suite}_programs.S"); fi
     clang "${flags[@]}" "$src" "${asm[@]}" "${objs[@]}" -no-pie -ldl -lm -o "$b/$suite"
 done
