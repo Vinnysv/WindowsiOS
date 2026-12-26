@@ -78,7 +78,6 @@ private final class ExternalWindowsCanvas: UIView {
     }
 }
 
-#if !WINDOWSIOS_SDK26
 @available(iOS 27, *)
 struct LocalExternalDisplayRegistration: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> RegistrationController { RegistrationController() }
@@ -89,20 +88,31 @@ struct LocalExternalDisplayRegistration: UIViewControllerRepresentable {
     }
 
     final class RegistrationController: UIViewController {
+        #if WINDOWSIOS_SDK26
+        private var registration: AnyObject?
+        #else
         private var registration: UISceneAccessoryRegistration?
+        #endif
 
         override func viewDidAppear(_ animated: Bool) {
             super.viewDidAppear(animated)
             guard registration == nil else { return }
             let configuration = UISceneConfiguration(name: "Windows External Display", sessionRole: .windowExternalDisplayNonInteractive)
             configuration.delegateClass = LocalExternalDisplayDelegate.self
+            #if WINDOWSIOS_SDK26
+            registration = win_register_external(self, configuration) as AnyObject?
+            #else
             registration = registerSceneAccessory(.externalNonInteractive(sceneConfiguration: configuration))
+            #endif
         }
 
         func unregister() {
+            #if WINDOWSIOS_SDK26
+            if let registration { win_unregister_external(self, registration) }
+            #else
             if let registration { unregisterSceneAccessory(registration) }
+            #endif
             registration = nil
         }
     }
 }
-#endif

@@ -26,6 +26,34 @@
 #include <sys/stat.h>
 
 static WinIOSBridge *s_shared_bridge = nil;
+
+// The Xcode 26 SDK predates the public iOS 27 scene accessory APIs. Resolve
+// those methods only on supported UIKit runtimes. Newer SDKs use Swift.
+@protocol WinExternalFactory
++ (instancetype)externalNonInteractiveSceneAccessoryWithConfiguration:(UISceneConfiguration *)configuration;
+@end
+@protocol WinExternalPresenter
+- (id)registerSceneAccessory:(id)accessory;
+- (void)unregisterSceneAccessory:(id)registration;
+@end
+
+id win_register_external(id controller, id configuration) {
+    if (@available(iOS 27, *)) {
+        Class factory=NSClassFromString(@"UISceneAccessory");
+        if (![factory respondsToSelector:@selector(externalNonInteractiveSceneAccessoryWithConfiguration:)] ||
+            ![controller respondsToSelector:@selector(registerSceneAccessory:)]) return nil;
+        id accessory=[(Class<WinExternalFactory>)factory externalNonInteractiveSceneAccessoryWithConfiguration:configuration];
+        if (accessory) return [(id<WinExternalPresenter>)controller registerSceneAccessory:accessory];
+    }
+    return nil;
+}
+
+void win_unregister_external(id controller, id registration) {
+    if (@available(iOS 27, *)) {
+        if (registration && [controller respondsToSelector:@selector(unregisterSceneAccessory:)])
+            [(id<WinExternalPresenter>)controller unregisterSceneAccessory:registration];
+    }
+}
 static _Atomic int high_refresh_3d;
 static _Atomic uint32_t active_output_size;
 
@@ -987,6 +1015,17 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         hingeDeg,
         pt.width, pt.height, scale];
     [txt writeToFile:statusFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    // The dock occupies the USB port, so a PC cannot monitor the session
+    // live. Retain the last connected display sample, only aggregate data.
+    if (running && screenMode) {
+        NSString *record=[NSString stringWithFormat:
+            @"build=%@\noutput=%ux%u\nguest=%ux%u\nlimit=%u\nmouse=%llu\nreports=%llu\ndelay_us=%llu\nlate=%llu\nshown=%llu\n",
+            [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"],
+            screenMode>>16, screenMode&65535u,w,h,display_frame_limit(thermalState,lowPowerMode),
+            inputTimes[0],inputTimes[1],inputTimes[2],inputTimes[3],displayStats.direct_presented];
+        [record writeToFile:[[self documentsPath] stringByAppendingPathComponent:@"dock_status.txt"]
+                 atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    }
 }
 
 - (void)handleVMExitWithReason:(NSString *)reason {

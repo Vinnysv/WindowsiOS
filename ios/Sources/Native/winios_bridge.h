@@ -5,6 +5,9 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+id _Nullable win_register_external(id controller, id configuration);
+void win_unregister_external(id controller, id registration);
+
 typedef void (^WinIOSStateCallback)(void);
 
 @interface WinIOSBridge : NSObject

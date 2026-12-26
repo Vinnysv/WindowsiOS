@@ -170,7 +170,6 @@ struct WindowsGuestView: View {
             .offset(x: -safe.leading, y: -safe.top)
         }
         .background { Color.black.ignoresSafeArea() }
-        #if !WINDOWSIOS_SDK26
         .background(alignment: .topLeading) {
             if #available(iOS 27, *) {
                 LocalExternalDisplayRegistration()
@@ -179,7 +178,6 @@ struct WindowsGuestView: View {
                     .accessibilityHidden(true)
             }
         }
-        #endif
         .ignoresSafeArea(.keyboard)
         .preferredColorScheme(.dark)
         .statusBarHidden()
