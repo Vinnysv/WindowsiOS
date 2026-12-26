@@ -10,7 +10,12 @@ permissions:
 jobs:
   shared-surfaces:
     if: github.event.repository.private == false
-    runs-on: macos-26
+    # Hosted arm64 Macs are often busy, so ask for each kind.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15, macos-26, macos-26-intel]
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 6
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
