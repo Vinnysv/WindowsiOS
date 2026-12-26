@@ -100,7 +100,7 @@ typedef struct HvCpu {
     uint64_t chain_thunk;    /* 0x428: hv_chain_thunk */
     uint64_t ijc_thunk;      /* 0x430: hv_ijc_thunk */
     uint64_t refill_ret;     /* 0x438: where it goes back to */
-    uint64_t ijc_tab[16];    /* 0x440: each flags value's branch-cache table (ijc + flags * table size) */
+    uint64_t ijc_tab[16];    /* 0x440: one branch-cache pointer per flags value */
     uint64_t gaddend[4];     /* 0x4c0: host addends of the pages groups of accesses on one base register were checked in (translate_mem) */
     uint64_t xjump_thunk;    /* 0x4e0: hv_xjump_thunk */
     /* 0x500: what tags in the return tables (ret_tab) are xored with, [0] user, [1] kernel.

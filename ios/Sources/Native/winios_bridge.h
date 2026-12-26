@@ -49,6 +49,7 @@ typedef void (^WinIOSStateCallback)(void);
 @property (nonatomic) BOOL usesExternalDisplay;
 - (void)bindExternalMetalLayer:(CAMetalLayer *)layer;
 - (void)unbindExternalMetalLayerIfCurrent:(CAMetalLayer *)layer;
+- (void)refreshFrameLimit;
 
 - (void)updateScreenSize:(CGSize)size scale:(CGFloat)scale;
 - (void)updateHingeStatus:(NSInteger)status angleDegrees:(double)angleDegrees;

@@ -82,6 +82,7 @@ static unsigned guest_cpu_count(NSString *profile) {
 }
 
 static unsigned display_frame_limit(NSProcessInfoThermalState state, BOOL lowPowerMode) {
+    if ([NSUserDefaults.standardUserDefaults boolForKey:@"windows.fixed60"]) return 60;
     NSString *profile = performance_profile();
     BOOL cooler = [profile isEqualToString:@"cooler"];
     BOOL faster = [profile isEqualToString:@"faster"] || [profile isEqualToString:@"faster5"] ||
@@ -220,6 +221,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     [self onGameControllersChanged:nil];
 }
 
+- (void)refreshFrameLimit { [self onPowerStateChanged:nil]; }
+
 - (void)onPowerStateChanged:(nullable NSNotification *)note {
     (void)note;
     NSProcessInfo *process = [NSProcessInfo processInfo];
@@ -260,6 +263,12 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 }
 
 - (BOOL)tryAcquireJIT:(BOOL)detachAfter {
+    NSUserDefaults *prefs=NSUserDefaults.standardUserDefaults;
+    NSString *selected=[prefs stringForKey:@"windows.vm.machineID"];
+    BOOL trial=[selected isEqualToString:[prefs stringForKey:@"windows.displayTrial"]];
+    if (trial && [selected isEqualToString:[prefs stringForKey:@"windows.interrupted3D"]])
+        [prefs setBool:NO forKey:@"windows.ramTrial"];
+    winios_set_ram_trial(trial && [prefs boolForKey:@"windows.ramTrial"]);
     BOOL largerCache = [[NSUserDefaults standardUserDefaults] boolForKey:@"windows.vm.largeTranslationCache"];
     size_t bytes = largerCache ? WINIOS_JIT_LARGE_BYTES : WINIOS_JIT_DEFAULT_BYTES;
     BOOL ok = winios_jit_acquire(bytes, detachAfter);
@@ -538,6 +547,10 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     uint64_t ramMB = 3072;
     if (preallocRam && preallocBytes >= (1024ull << 20)) {
         ramMB = preallocBytes >> 20;
+        NSUserDefaults *settings=NSUserDefaults.standardUserDefaults;
+        if (ramMB>4608 && (![settings boolForKey:@"windows.ramTrial"] ||
+            ![[settings stringForKey:@"windows.vm.machineID"] isEqualToString:[settings stringForKey:@"windows.displayTrial"]]))
+            ramMB=4608;
     } else {
         uint64_t availMB = [self availableMemoryMB];
         if (availMB >= 5000) ramMB = 4096;
@@ -568,11 +581,13 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     atomic_store(&high_refresh_3d, 0);
     NSProcessInfo *power = NSProcessInfo.processInfo;
     BOOL fastDisplay = _wddmRequested &&
+        ![NSUserDefaults.standardUserDefaults boolForKey:@"windows.fixed60"] &&
         [NSUserDefaults.standardUserDefaults boolForKey:@"windows.highRefresh3D"] &&
         display_frame_limit(power.thermalState, power.lowPowerModeEnabled) == 60 &&
         UIScreen.mainScreen.maximumFramesPerSecond >= 120 &&
         !(self.usesExternalDisplay && _externalLayer);
     if (setenv("HV_WINDOWS_3D", _wddmRequested ? "1" : "0", 1) != 0 ||
+        setenv("HV_COMPACT_JIT_METADATA", _wddmRequested ? "1" : "0", 1) != 0 ||
         setenv("HV_WINDOWS_3D_HZ", fastDisplay ? "120" : "60", 1) != 0) {
         _vmStatus = @"Unable to configure the virtual display. Restart Windows iOS.";
         dispatch_async(_diagQueue, ^{ [self writeDiagnosticsSnapshot]; });
@@ -813,6 +828,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"thermal_state: %ld\n"
         @"low_power_mode: %d\n"
         @"display_limit_hz: %u\n"
+        @"fixed_60: %d\n"
         @"fb_size: %ux%u\n"
         @"frames_presented: %llu\n"
         @"gpu_upload_bytes: %llu\n"
@@ -894,6 +910,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         (long)thermalState,
         lowPowerMode,
         display_frame_limit(thermalState, lowPowerMode),
+        [NSUserDefaults.standardUserDefaults boolForKey:@"windows.fixed60"],
         w, h,
         frames,
         displayStats.upload_bytes,

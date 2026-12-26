@@ -219,7 +219,8 @@ static void ijc_clear(HvCpu *cpu, int kernel) {
     if (!cpu->pc_state) return;
     memset(cpu->pc_state->ijc_hint[kernel], 0, sizeof cpu->pc_state->ijc_hint[kernel]);
     for (int t = kernel; t < HV_IJC_TABLES; t += 2)
-        memset(cpu->pc_state->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8), 0, HV_IJC_TABLE_BYTES);
+        if (cpu->pc_state->ijc_by_flags[t])
+            memset(cpu->pc_state->ijc_by_flags[t], 0, HV_IJC_TABLE_BYTES);
 }
 
 /* ASIDs live in TTBR0 unless TCR.A1 (bit 22) puts them in TTBR1 (as Windows 11 ARM64 does);
@@ -534,7 +535,8 @@ static void ijc_clear_page(HvCpu *cpu, uint64_t page, int kernel, uint64_t salt,
     if (!bits) return;
     for (int t = kernel; t < HV_IJC_TABLES; t += 2) {
         if (!(m->ijc_tables_used >> t & 1)) continue;
-        uint64_t *tab = m->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8);
+        uint64_t *tab = m->ijc_by_flags[t];
+        if (!tab) continue;
         const uint32_t insns_per_piece = 1u << (HV_TLB_PAGE_BITS - 8);
         for (uint32_t piece = 0; piece < 64; piece++) {
             if (!(bits >> piece & 1)) continue;
@@ -960,7 +962,14 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
     HvMachine *m = cpu->m;
     HvPerCpu *pcs = cpu->pc_state;
     int kernel = b->flags & HV_BLOCK_EL1;
-    uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
+    unsigned table = b->flags & (HV_IJC_TABLES-1);
+    uint64_t *t = pcs->ijc_by_flags[table];
+    if (!t) {
+        t = calloc(1, HV_IJC_TABLE_BYTES);
+        if (!t) return; /* uncacheable, keep dispatching the block */
+        pcs->ijc_by_flags[table] = t;
+        cpu->ijc_tab[table] = (uint64_t)(uintptr_t)t;
+    }
     uint64_t tag = b->va ^ cpu->ijc_salt[kernel];
     uint64_t *ent = t + (size_t)hv_ijc_index(tag) * 2;
     if (ent[0] != tag && ent[0]) ent[2] = ent[0], ent[3] = ent[1]; /* way 0's goes to way 1 (over this one's, if there) */
@@ -1076,7 +1085,7 @@ static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
         pcs->jc[j].va = va, pcs->jc[j].b = b;
     }
     if (m->stats_interval) { /* what the fill replaces, as the dispatcher counts it */
-        uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
+        const uint64_t *t = (const uint64_t *)(uintptr_t)cpu->ijc_tab[b->flags & (HV_IJC_TABLES-1)];
         uint64_t tag = b->va ^ cpu->ijc_salt[kernel];
         uint64_t old = t[(size_t)hv_ijc_index(tag) * 2];
         int k = !old ? 0 : (old >> 48) != (tag >> 48) ? 1 : 2;

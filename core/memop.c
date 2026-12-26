@@ -395,6 +395,52 @@ static uint8_t *vreg(HvCpu *cpu, int r) {
     return (uint8_t *)&cpu->v[r & 31];
 }
 
+#ifdef HV_WDDM
+/* Copy a dense run of paired Q-register loads or stores under one GPU
+   pin. Validate the entire run before changing registers or memory. A
+   page split, hole, unsupported form or abort takes the normal per-PC
+   path. No renderer address survives this operation. */
+int hv_gpu_vector_burst(HvCpu *cpu,const unsigned char *ops,unsigned count) {
+    if (count<2 || count>16 || cpu->m->stats_interval || cpu->m->watch_va || cpu->m->watch_pa)
+        return 0;
+    uint8_t regs[32];
+    uint64_t base=0,first=0;
+    int rn=0,write=0;
+    for (unsigned i=0;i<count;i++) {
+        HvMemOp op;
+        uint32_t w;
+        memcpy(&w,ops+4*i,4);
+        if (hv_mem_decode(w,&op) || op.kind!=HV_MEM_PAIR || !op.vec || op.size!=4 ||
+            op.bytes!=32 || op.unpriv || op.align ||
+            (op.mode!=HV_ADDR_OFFSET && op.mode!=HV_ADDR_POST && op.mode!=HV_ADDR_PRE))
+            return 0;
+        if (!i) {
+            rn=op.rn; write=op.store; base=base_reg(cpu,rn);
+        } else if (rn!=op.rn || write!=op.store) return 0;
+        uint64_t a=base+(op.mode==HV_ADDR_POST ? 0 : op.imm);
+        if (!i) first=a;
+        if (a!=first+32*i) return 0;
+        if (op.mode!=HV_ADDR_OFFSET) base+=op.imm;
+        regs[2*i]=op.rt; regs[2*i+1]=op.rt2;
+    }
+    if ((first&4095u)+count*32u>4096u) return 0;
+    uint64_t pa;
+    if (hv_mmu_access(cpu,first,write ? HV_ACC_WRITE : HV_ACC_READ,cpu->el,&pa) ||
+        !hv_gpu_contains(cpu->m,pa)) return 0;
+    HvGpuPin pin;
+    uint8_t *mapped=hv_gpu_pin(cpu->m,pa,32*count,&pin);
+    if (!mapped) return 0;
+    for (unsigned i=0;i<count*2;i++) {
+        uint8_t *v=vreg(cpu,regs[i]);
+        if (write) memcpy(mapped+16*i,v,16);
+        else memcpy(v,mapped+16*i,16);
+    }
+    hv_gpu_unpin(&pin);
+    set_base(cpu,rn,base);
+    return 1;
+}
+#endif
+
 static uint64_t extend(uint64_t v, const HvMemOp *op) {
     int bits = 8 << op->size;
     if (op->sign == 64) return (uint64_t)sext(v, bits);

@@ -6,6 +6,7 @@
 #include "mmu.h"
 #include "gpu_memory.h"
 #include "gpu3d.h"
+#include "memop.h"
 
 __asm__(
     ".pushsection .rodata\n"
@@ -29,10 +30,22 @@ __asm__(
     "stlxr w3,x2,[x0]\n"
     "cbnz w3,ap_excl\n"
     "b ap_done\n"
+    ".global ap_upload,ap_download\n"
+    "ap_upload: stp q0,q1,[x0],#32\n"
+    "stp q2,q3,[x0],#32\n"
+    "stp q4,q5,[x0],#32\n"
+    "stp q6,q7,[x0],#32\n"
+    "b ap_done\n"
+    "ap_download: ldp q0,q1,[x0]\n"
+    "ldp q2,q3,[x0,#32]\n"
+    "ldp q4,q5,[x0,#64]\n"
+    "ldp q6,q7,[x0,#96]\n"
+    "b ap_done\n"
     "ap_done: nop\n"
     ".popsection\n");
 
 extern const char ap_read[], ap_write[], ap_wide[], ap_add[], ap_cas[], ap_pair[], ap_excl[], ap_done[];
+extern const unsigned char ap_upload[],ap_download[];
 enum { PAGE=4096, PA=0x100000, CODE=0x10000, DATA=0x20000, OFFSET=3*PAGE };
 #define BAR UINT64_C(0x8000000000)
 #define PC(sym) (CODE + (uintptr_t)(sym) - (uintptr_t)ap_read)
@@ -103,6 +116,20 @@ int main(void) {
         old[0]=~seed;
         p[0]=seed;
         CHECK(!hv3_aperture_map(&gpu,1,OFFSET,p,PAGE));
+        unsigned char fixture[128];
+        for (unsigned j=0;j<128;j++) fixture[j]=(unsigned char)(i*17+j);
+        memcpy(cpu.v,fixture,128);
+        cpu.x[0]=DATA+192;
+        CHECK(hv_gpu_vector_burst(&cpu,ap_upload,4) && cpu.x[0]==DATA+320);
+        CHECK(!memcmp((uint8_t *)p+192,fixture,128));
+        memset(cpu.v,0,128);
+        cpu.x[0]=DATA+192;
+        CHECK(hv_gpu_vector_burst(&cpu,ap_download,4) && !memcmp(cpu.v,fixture,128));
+        cpu.x[0]=DATA+PAGE-96;
+        CHECK(!hv_gpu_vector_burst(&cpu,ap_upload,4) && cpu.x[0]==DATA+PAGE-96);
+        CHECK(!execute(PC(ap_upload),DATA+320,0,1) && cpu.x[0]==DATA+448);
+        memset(cpu.v,0,128);
+        CHECK(!execute(PC(ap_download),DATA+320,0,0) && !memcmp(cpu.v,fixture,128));
         CHECK(!execute(PC(ap_read),DATA,0,0) && cpu.x[6]==seed);
         cpu.x[15]=seed+1;
         CHECK(!execute(PC(ap_write),DATA,0,1) && p[0]==seed+1);

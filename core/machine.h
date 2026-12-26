@@ -162,7 +162,8 @@ typedef struct HvPerCpu {
     /* Interrupt lines into this CPU, driven by the GIC. First and together:
        translated code reads both with one load (HvCpu.lines_ptr). */
     int irq_line, fiq_line;
-    uint64_t *ijc;           /* indirect-branch cache tables (cpu->ijc points here) */
+    uint64_t *ijc;           /* table zero, retained for the original cache ABI */
+    uint64_t *ijc_by_flags[HV_IJC_TABLES]; /* allocated on first fill by this CPU */
     uint64_t ijc_pages[2][1024]; /* hashed bitmap of the user pages any process cached targets in (for all-ASID TLBIs) */
     /* Hashed bitmap of (page, salt) pairs with cached targets: a TLBI for one
        address space drops its entries only if that address space cached

@@ -49,6 +49,8 @@ typedef struct Hv3 {
     uint64_t commands,submits,errors;
     uint32_t last_error;
     void (*notify_ready)(HvMachine *);
+    uint8_t *scanout_scratch;
+    size_t scanout_capacity;
 } Hv3;
 #ifdef __cplusplus
 extern "C" {

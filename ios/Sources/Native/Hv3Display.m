@@ -223,12 +223,20 @@ static uint32_t snapshot(Hv3 *g,Hv3Resource *r,Hv3Surface *s) {
     SetScanout p=s->layout;
     uint32_t stride=p.rect.w*4;
     size_t length=(size_t)stride*p.rect.h;
-    uint8_t *data=calloc(1,length);
-    if (!data) return H3_NOMEM;
+    // The control-queue lock serializes all scanouts. No other thread
+    // can outlive this copy because the display owns its own pixels.
+    if (length > g->scanout_capacity) {
+        uint8_t *next=realloc(g->scanout_scratch,length);
+        if (!next) return H3_NOMEM;
+        g->scanout_scratch=next;
+        g->scanout_capacity=length;
+    }
+    uint8_t *data=g->scanout_scratch;
     int rc=-1;
     if (r->blob_mem==VIRGL_RENDERER_BLOB_MEM_GUEST) {
         rc=read_iov(r,&p,data);
     } else if (!r->blob_mem && g->api.transfer_read_iov) {
+        memset(data,0,length);
         uint32_t box[6]={p.rect.x,p.rect.y,0,p.rect.w,p.rect.h,1};
         struct iovec v={.iov_base=data,.iov_len=length};
         rc=g->api.transfer_read_iov(r->id,0,0,stride,0,(struct virgl_box *)box,0,&v,1);
@@ -243,7 +251,6 @@ static uint32_t snapshot(Hv3 *g,Hv3Resource *r,Hv3Surface *s) {
         to_bgra(data,length/4,p.format);
         rc=hv_fb_display_set_scanout(g->display,p.rect.w,p.rect.h,data,stride);
     }
-    free(data);
     if (rc) return H3_ERR;
     publish(s);
     return H3_OK;

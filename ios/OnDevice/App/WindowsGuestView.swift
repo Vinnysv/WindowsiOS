@@ -9,6 +9,10 @@ struct WindowsGuestView: View {
     @AppStorage("windows.session.showsLaptopKeyboard") private var showsKeyboard = true
     @AppStorage("windows.session.showsStats") private var showSessionStats = false
     @AppStorage("windows.experimental3D") private var experimental3D = false
+    @AppStorage("windows.fixed60") private var fixed60 = false
+    @Environment(\.scenePhase) private var phase
+    @StateObject private var dock = LocalDock()
+    @AppStorage("windows.dockInput") private var dockInput = true
     @State private var display3D = Display3DStatus()
     @State private var showing3DStatus = false
     @State private var confirmWindowTest = false
@@ -23,6 +27,12 @@ struct WindowsGuestView: View {
     @State private var displayDriverSetupError: String?
 
     private var wants3D: Bool { vm.localVirtualDisplay && experimental3D }
+    private var useDock: Bool {
+        dockInput && vm.hasExternalDisplay && vm.usesExternalDisplay &&
+        phase == .active && vm.isVMRunning && !vm.systemKeyboardVisible &&
+        !showingControllerProfiles && !showingPerformance && !showingSharedFiles &&
+        vm.activeSafariURL == nil && displayCommandTask == nil
+    }
 
     // Read only host state so the controls work before a guest driver starts
     // and remain usable after a failed mode change or a Windows reset.
@@ -100,7 +110,7 @@ struct WindowsGuestView: View {
 
                 if externalDisplay {
                     VStack(spacing: 0) {
-                        Label("Windows is on the external display", systemImage: "display")
+                        Label("External display · " + dock.summary, systemImage: "display")
                             .font(.footnote.weight(.medium))
                             .foregroundStyle(.secondary)
                             .padding(.top, max(safe.top, 10))
@@ -170,7 +180,16 @@ struct WindowsGuestView: View {
                 catch { return }
             }
         }
+        .task(id: useDock) { @MainActor in
+            let enabled = useDock
+            while !Task.isCancelled {
+                dock.update(input: enabled)
+                do { try await Task.sleep(for: .milliseconds(750)) }
+                catch { return }
+            }
+        }
         .onDisappear {
+            dock.stop()
             vm.systemKeyboardVisible = false
             displayCommandTask?.cancel()
         }
@@ -324,11 +343,16 @@ struct WindowsGuestView: View {
                 Text("Laptop").tag(PostureMode.laptop)
             }
             if vm.hasExternalDisplay {
+                Toggle("Dock Mouse and Keyboard", isOn: $dockInput)
                 Toggle("Use External Display", isOn: Binding(
                     get: { vm.usesExternalDisplay },
                     set: { WinIOSBridge.shared.usesExternalDisplay = $0 }
                 ))
             }
+            Toggle("Fixed 60 Hz", isOn: Binding(get: { fixed60 }, set: { enabled in
+                fixed60 = enabled
+                WinIOSBridge.shared.refreshFrameLimit()
+            }))
             Toggle("Fill Screen", isOn: $fillsDisplay)
             Toggle("Show RAM and Thermal Status", isOn: $showSessionStats)
             Button("Reset Zoom", systemImage: "minus.magnifyingglass") { zoomResetRequest += 1 }
@@ -351,8 +375,8 @@ struct WindowsGuestView: View {
                             WinIOSBridge.shared.sendKeyCombo(withModifiers: [0xe3, 0xe1], key: 0x4f)
                         }
                         Button("Display Settings") { sendDisplayCommand("ms-settings:display") }
+                        Button("PC Screen Only · VirtIO") { sendDisplayCommand("DisplaySwitch.exe /internal") }
                         if vm.isDisplayTrial {
-                            Button("PC Screen Only") { sendDisplayCommand("DisplaySwitch.exe /internal") }
                             Button("Second Screen Only") { sendDisplayCommand("DisplaySwitch.exe /external") }
                             Button("Duplicate Displays") { sendDisplayCommand("DisplaySwitch.exe /clone") }
                         }

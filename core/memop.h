@@ -49,6 +49,9 @@ int hv_mem_decode(uint32_t insn, HvMemOp *op);
    misses and device accesses, and the only path for exclusives.
    Returns 1 if the block must leave (an abort was taken). */
 int hv_mem_emulate(HvCpu *cpu, uint32_t insn, uint64_t pc);
+#ifdef HV_WDDM
+int hv_gpu_vector_burst(HvCpu *cpu,const unsigned char *ops,unsigned count);
+#endif
 
 /* Virtual-memory access from C (used by DC ZVA and tests). el selects the
    permissions. Returns 0, or 1 after taking a data abort. */

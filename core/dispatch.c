@@ -483,7 +483,7 @@ static void *fast_resume(HvCpu *cpu) {
     uint64_t va = cpu->pc;
     if ((int)((va >> 55) & 1) != kernel || (va & 3)) return NULL;
     uint64_t tag = va ^ cpu->ijc_salt[kernel];
-    uint64_t *ent = p->ijc + (size_t)(flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8) + (size_t)hv_ijc_index(tag) * 2;
+    const uint64_t *ent = (const uint64_t *)(uintptr_t)cpu->ijc_tab[flags & (HV_IJC_TABLES-1)] + (size_t)hv_ijc_index(tag) * 2;
     void *code = ent[0] == tag ? (void *)(uintptr_t)ent[1] : ent[2] == tag ? (void *)(uintptr_t)ent[3] : NULL;
     if (!code) code = hv_ijc_resolve(cpu, va, flags); /* made already but not cached: cache it */
     if (code) {
@@ -567,6 +567,10 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
             return 1;
         }
         const unsigned char *payload = (const unsigned char *)(info_in + 1);
+#ifdef HV_WDDM
+        if (__atomic_load_n(&cpu->m->gpu_window.base, __ATOMIC_RELAXED) &&
+            hv_gpu_vector_burst(cpu,payload,count)) return 0;
+#endif
         for (uint32_t i = 0; i < count; i++) {
             uint32_t word;
             memcpy(&word, payload + i * sizeof word, sizeof word);
@@ -1230,10 +1234,9 @@ static int run_loop(HvCpu *cpu, int one) {
         /* EL0 tables only hold user VAs and EL1 tables kernel VAs, so each half has its own salt. */
         int kernel = b->flags & HV_BLOCK_EL1;
         if (m->chain && b->va != m->stop_pc && b->va != m->stop_pc2 && (int)((b->va >> 55) & 1) == kernel) {
-            HvPerCpu *pcs = cpu->pc_state;
-            uint64_t *t = pcs->ijc + (size_t)(b->flags & (HV_IJC_TABLES - 1)) * (HV_IJC_TABLE_BYTES / 8);
+            const uint64_t *t = (const uint64_t *)(uintptr_t)cpu->ijc_tab[b->flags & (HV_IJC_TABLES-1)];
             uint64_t tag = b->va ^ cpu->ijc_salt[kernel];
-            uint64_t *ent = t + (size_t)hv_ijc_index(tag) * 2;
+            const uint64_t *ent = t + (size_t)hv_ijc_index(tag) * 2;
             if (why == 5 && (ent[0] == tag || ent[2] == tag)) {
                 why = 4; /* it was cached: not a miss */
                 static int dbg = -1, shown;

@@ -29,6 +29,7 @@ bool winios_jit_acquire(size_t bytes, bool detach_after);
 bool winios_jit_is_live(void);
 WinIosDualMapping winios_jit_mapping(void);
 void *winios_jit_guest_ram(uint64_t *out_bytes);
+void winios_set_ram_trial(bool enabled);
 const char *winios_jit_status_text(void);
 size_t winios_available_memory_bytes(void);
 

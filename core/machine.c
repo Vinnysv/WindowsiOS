@@ -68,6 +68,12 @@ static int init_rest(HvMachine *m) {
        chainable exits each at most. Untouched entries cost nothing. */
     size_t bytes = m->jit.capacity * sizeof(uint32_t);
     m->max_blocks = (uint32_t)(bytes / 160 < 4096 ? 4096 : bytes / 160);
+    // iOS GPU clients share the address space with the emulator. Large
+    // translation regions reserve metadata for a realistic block mix.
+    // The existing capacity collection handles unusually small blocks.
+    if (bytes >= (256u<<20) && getenv("HV_COMPACT_JIT_METADATA") &&
+        !strcmp(getenv("HV_COMPACT_JIT_METADATA"),"1"))
+        m->max_blocks = (uint32_t)(bytes / 320);
     m->max_slots = m->max_blocks * 2;
     static uint64_t next_cookie;
     m->jit_cookie = __atomic_add_fetch(&next_cookie, 1, __ATOMIC_RELAXED);
@@ -106,7 +112,7 @@ static int init_rest(HvMachine *m) {
     int wide = !wide_asid || atoi(wide_asid) != 0;
     for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */
         HvPerCpu *p = &m->percpu[i];
-        p->ijc = calloc(HV_IJC_TABLES * HV_IJC_TABLE_BYTES / 8, 8);
+        p->ijc = p->ijc_by_flags[0] = calloc(1, HV_IJC_TABLE_BYTES);
         p->ucode = calloc(1u << HV_UCODE_BITS, 8);
         p->cid_chunks = calloc(65536, sizeof *p->cid_chunks);
         if (!p->ijc || !p->ucode || !p->cid_chunks) return -1;
@@ -287,7 +293,7 @@ void hv_machine_free(HvMachine *m) {
     }
     free(m->blocks);
     for (int i = 0; i < HV_MAX_CPUS; i++) {
-        free(m->percpu[i].ijc);
+        for (unsigned t=0; t<HV_IJC_TABLES; t++) free(m->percpu[i].ijc_by_flags[t]);
         free(m->percpu[i].ucode);
         free(m->percpu[i].cid_chunks);
         free(m->percpu[i].user_slots);
@@ -505,7 +511,7 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     HvPerCpu *p = cpu->pc_state;
     /* Ids start over, so entries tagged with the old ones must go. */
     for (int t = 0; t < HV_IJC_TABLES; t++)
-        if (p->ijc_tables_used >> t & 1) memset(p->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8), 0, HV_IJC_TABLE_BYTES);
+        if (p->ijc_by_flags[t]) memset(p->ijc_by_flags[t], 0, HV_IJC_TABLE_BYTES);
     p->ijc_tables_used = 0;
     memset(p->ijc_keyed, 0, sizeof p->ijc_keyed);
     p->ijc_keyed_count = 0;
@@ -514,7 +520,11 @@ void hv_cpu_reset_index(HvCpu *cpu, HvMachine *m, uint32_t index) {
     memset(p->jc, 0, sizeof p->jc);
     cpu->ijc = (uint64_t)(uintptr_t)p->ijc;
     cpu->lines_ptr = (uint64_t)(uintptr_t)&p->irq_line;
-    for (int t = 0; t < HV_IJC_TABLES; t++) cpu->ijc_tab[t] = (uint64_t)(uintptr_t)(p->ijc + (size_t)t * (HV_IJC_TABLE_BYTES / 8));
+    // Unused flag combinations share a permanent all-miss table. All
+    // generated reads still use the same direct two-way lookup.
+    static uint64_t empty_ijc[HV_IJC_TABLE_BYTES/8];
+    for (int t=0; t<HV_IJC_TABLES; t++)
+        cpu->ijc_tab[t]=(uint64_t)(uintptr_t)(p->ijc_by_flags[t] ? p->ijc_by_flags[t] : empty_ijc);
     hv_ret_clear(cpu);
     cpu->next_cid = 1;
     cpu->kernel_gen = 1;

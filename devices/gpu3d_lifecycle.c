@@ -20,6 +20,10 @@ Hv3 *hv3_start(HvVirtio *v, HvFbDisplay *display) {
     /* The bootstrap EGL context is current on this thread. */
     if (hv3_discover(g) || !g->ncaps || g->ncaps > H3_CAPSETS) goto close_runtime;
     if (hv3_aperture_init(g)) goto close_runtime;
+    // Secure space for the boot desktop before Windows brings up multiple
+    // Direct3D clients. Actual pages are touched only on the fallback path.
+    g->scanout_scratch = malloc(4u<<20);
+    if (g->scanout_scratch) g->scanout_capacity = 4u<<20;
     hv3_egl_unbind(g);
     return g;
 
@@ -92,5 +96,6 @@ void hv3_stop(Hv3 *g) {
     hv3_runtime_close(g);
     release_backings(g);
     hv3_fences_close(g);
+    free(g->scanout_scratch);
     free(g);
 }

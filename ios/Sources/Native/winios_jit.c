@@ -87,6 +87,9 @@ static uint64_t g_guest_ram_bytes;
 static atomic_bool g_jit_live;
 static char g_status[256] = "Not initialized";
 
+static atomic_bool g_ram_trial;
+void winios_set_ram_trial(bool enabled) { atomic_store(&g_ram_trial,enabled); }
+
 static void prealloc_ledger_exempt_ram(void) {
     if (g_guest_ram) return;
     uint64_t phys_mem = 0;
@@ -94,9 +97,10 @@ static void prealloc_ledger_exempt_ram(void) {
     sysctlbyname("hw.memsize", &phys_mem, &len, NULL, 0);
     uint64_t phys_mb = phys_mem >> 20;
     /* Size Guest RAM to fit comfortably within iOS 36-bit user VA ceiling alongside TXM JIT RX/RW + JIT tables */
-    static const uint64_t candidates_mb[] = {4608, 4096, 3584, 3072, 2560, 2048};
+    static const uint64_t candidates_mb[] = {4864, 4608, 4096, 3584, 3072, 2560, 2048};
     for (size_t i = 0; i < sizeof(candidates_mb) / sizeof(candidates_mb[0]); i++) {
         uint64_t mb = candidates_mb[i];
+        if (mb>4608 && (!atomic_load(&g_ram_trial) || phys_mb<10240)) continue;
         if (phys_mb > 0 && mb + 2560 > phys_mb) continue;
         uint8_t *p = hv_alloc_no_footprint(mb << 20);
         if (p) {

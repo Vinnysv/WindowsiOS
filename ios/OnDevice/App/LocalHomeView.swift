@@ -9,6 +9,8 @@ struct LocalHomeView: View {
     @AppStorage("windows.vm.largeTranslationCache") private var largerTranslationCache = false
     @AppStorage("windows.experimental3D") private var experimental3D = false
     @AppStorage("windows.highRefresh3D") private var highRefresh3D = false
+    @AppStorage("windows.fixed60") private var fixed60 = false
+    @AppStorage("windows.ramTrial") private var ramTrial = false
     @AppStorage("windows.session.showsStats") private var showSessionStats = false
     @State private var showingControllerProfiles = false
     @State private var showingPerformance = false
@@ -205,9 +207,27 @@ struct LocalHomeView: View {
                                     .foregroundStyle(.secondary)
                             }
                         }
-                        .disabled(!vm.canManageLocalMachines)
+                        .disabled(!vm.canManageLocalMachines || fixed60)
                         .accessibilityIdentifier("local.highRefresh3D")
                     }
+                }
+                Toggle(isOn: $fixed60) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Fixed 60 Hz")
+                        Text("Keep the app’s target at 60 Hz on the phone and external screen. Overrides High Refresh Rate. iOS may still reduce actual frame rates.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                }
+                .onChange(of: fixed60) { _, _ in WinIOSBridge.shared.refreshFrameLimit() }
+                if vm.isDisplayTrial {
+                    Toggle(isOn: $ramTrial) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("4,864 MiB RAM Trial")
+                            Text("Request 256 MiB more RAM for this test copy on the next app launch. An interrupted 3D session resets this option.")
+                                .font(.footnote).foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(!vm.canManageLocalMachines)
                 }
                 Toggle(isOn: $largerTranslationCache) {
                     VStack(alignment: .leading, spacing: 3) {
