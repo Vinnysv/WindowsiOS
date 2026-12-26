@@ -9,6 +9,7 @@
 #define check(x) do { if (!(x)) { fprintf(stderr, "line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 enum { W = 1920, H = 1080, STRIDE = W * 4 };
 static id<MTLDevice> device;
+static bool renders;
 
 struct Client {
     void *base;
@@ -32,7 +33,9 @@ static Client open_surface(int fd, size_t size) {
                                                                                  width:W height:H mipmapped:NO];
     d.storageMode = MTLStorageModeShared;
     d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-    d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    // Only Apple GPUs draw to linear textures. Others write them with a copy.
+    renders = [device supportsFamily:MTLGPUFamilyApple1];
+    d.usage = MTLTextureUsageShaderRead | (renders ? MTLTextureUsageRenderTarget : 0);
     c.texture = [c.buffer newTextureWithDescriptor:d offset:0 bytesPerRow:STRIDE];
     check(c.texture);
     c.queue = [device newCommandQueue];
@@ -48,6 +51,18 @@ static void finish(id<MTLCommandBuffer> cb) {
 
 static void draw(Client &c, double level) {
     id<MTLCommandBuffer> cb = [c.queue commandBuffer];
+    if (!renders) {
+        id<MTLBuffer> in = [device newBufferWithLength:STRIDE * H options:MTLResourceStorageModeShared];
+        uint32_t *px = (uint32_t *)in.contents;
+        for (size_t i = 0; i < (size_t)W * H; i++) px[i] = 0xff000000u | (uint32_t)level * 0x010101u;
+        id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+        [b copyFromBuffer:in sourceOffset:0 sourceBytesPerRow:STRIDE sourceBytesPerImage:STRIDE * H
+               sourceSize:MTLSizeMake(W, H, 1) toTexture:c.texture destinationSlice:0 destinationLevel:0
+        destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [b endEncoding];
+        finish(cb);
+        return;
+    }
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = c.texture;
     rp.colorAttachments[0].loadAction = MTLLoadActionClear;
@@ -109,5 +124,6 @@ int main() {
         for (int i = 0; i < 100 && s[0]; i++, usleep(20000)) @autoreleasepool { dxmt_shared_stats(s); }
         check(!s[0] && !s[1] && !s[2]);
         puts("shared surfaces: one mapping, exact pixels for every client, all released");
+        puts(renders ? "written by render passes" : "written by GPU copies");
     }
 }
