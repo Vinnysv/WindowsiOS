@@ -43,11 +43,13 @@ enum { OPT_REGISTER=1, OPT_LOOP=2, OPT_BURST=4, OPT_EXACT=8, OPT_STREAM=16,
        OPT_SHADOW=4096, OPT_BRANCH_REGION=8192,
        OPT_SPLIT=1u<<14, OPT_COUNTED=1u<<15, OPT_INDEXED=1u<<16,
        OPT_INTEGER=1u<<17, OPT_STACK=1u<<18, OPT_FLOW=1u<<19,
-       OPT_DIRECT=1u<<20, OPT_COMPACT=1u<<21, OPT_PAGE_SELECT=1u<<22 };
+       OPT_DIRECT=1u<<20, OPT_COMPACT=1u<<21, OPT_PAGE_SELECT=1u<<22,
+       OPT_FAST_READ=1u<<23, OPT_NATIVE_MISS=1u<<24, OPT_DEPENDENT=1u<<25 };
 #define DEFAULT_PASSES (OPT_REGISTER|OPT_LOOP|OPT_BURST|OPT_STREAM|OPT_DUAL|OPT_REFILL| \
                         OPT_AFFINE|OPT_PAGE|OPT_REGION|OPT_LEAF|OPT_EXCLUSIVE| \
                         OPT_SHADOW|OPT_BRANCH_REGION|OPT_SPLIT|OPT_COUNTED|OPT_INDEXED| \
-                        OPT_INTEGER|OPT_STACK|OPT_FLOW|OPT_DIRECT|OPT_COMPACT|OPT_PAGE_SELECT)
+                        OPT_INTEGER|OPT_STACK|OPT_FLOW|OPT_DIRECT|OPT_COMPACT|OPT_PAGE_SELECT| \
+                        OPT_FAST_READ|OPT_NATIVE_MISS|OPT_DEPENDENT)
 static unsigned translation_passes(void) {
     static __thread int initialized;
     static __thread unsigned mask;
@@ -93,6 +95,7 @@ typedef struct {
     uint16_t first, last, end;
     uint32_t copy_at;
     uint32_t compact_count; /* nonzero only for eligible contiguous runs of memory instructions */
+    uint32_t retry_at; /* hot word before materializing the burst's first address */
     uint32_t snapshot[HV_MEM_BURST_MAX];
 } Group;
 
@@ -1227,13 +1230,17 @@ static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc) {
     int el_idx = g_el;
     uint32_t slow = ~0u;
     int addend = U;
+    int fast_read = (e->passes & OPT_FAST_READ) && !hv_knob[HV_K_TEST3] && !e->m->trace;
+    int fixed_vec = fast_read && vec_kind &&
+                    (op.mode == HV_ADDR_BASE || (op.mode == HV_ADDR_POST && op.rm == 31));
     if (!role) {
     /* A separate projection for ordinary EL0 reads. It shares the canonical
        entry's page checks and refill, but each tag/addend pair is 16 bytes.
        With a direct base, A is free. Fetch both words before checking the
        tag, retaining T for the exact out-of-line recheck on page tails. */
     int dense = !el_idx && op.load && !op.store && hv_dense_reads() &&
-                (op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_LITERAL || op.kind == HV_MEM_LDRA);
+                (op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_LITERAL || op.kind == HV_MEM_LDRA ||
+                 (fast_read && pair) || fixed_vec);
     uint32_t tlb;
     if (dense) {
         put(e, UBFM_X(T, addr, HV_TLB_PAGE_BITS, HV_TLB_PAGE_BITS + HV_TLB_BITS - 1));
@@ -1244,6 +1251,14 @@ static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc) {
     if (dense && direct) {
         addend = A;
         put(e, LDR_X(A, T, tlb + 8));
+    } else if (dense && fast_read && (pair || fixed_vec || op.mode == HV_ADDR_REG)) {
+        /* Indexed/offset accesses need A live for the exact fault address.
+           Consume the slot pointer in T while the tag is in flight. Paired
+           and structure operations form the host address before reusing T
+           for any displaced operands. A scalar load may use [A,T] even
+           when its destination is T, since it has no host writeback. */
+        addend = T;
+        put(e, LDR_X(T, T, tlb + 8));
     }
     put(e, SUB_X(U, addr, U));
     int host_align = (op.align || op.kind == HV_MEM_ORDERED) && op.bytes > 1;
@@ -1254,25 +1269,27 @@ static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc) {
         put(e, 0xd1000000u | HV_TLB_ADJ << 10 | U << 5 | U); /* sub U, U, #ADJ */
         put(e, 0x92400000u | (64u - HV_TLB_PAGE_BITS) << 16 | (63u - HV_TLB_PAGE_BITS + k) << 10 | U << 5 | U);
     } else {
-        if ((e->passes & OPT_EXACT) || op.bytes > HV_TLB_ADJ + 1)
+        if (addend == T || (e->passes & OPT_EXACT) || op.bytes > HV_TLB_ADJ + 1)
             put_add_imm(e,U,U,(int64_t)op.bytes-1-HV_TLB_ADJ);
         put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
     }
     put(e, CBNZ_X(U));
     /* The tag branch precedes the memory op and its writeback. Ordinary
        pre/post-index forms can retry from the original register state.
-       Vector structures and synthetic exclusive operations retain the slow path. */
+       Fixed vector increments are retried before any lane or base changes.
+       Leave register-increment structure accesses on the full helper. */
     int writeback=op.mode==HV_ADDR_PRE || op.mode==HV_ADDR_POST;
     int retry_base=(e->passes & OPT_REFILL) && (op.kind==HV_MEM_SINGLE || op.kind==HV_MEM_PAIR) &&
                    (op.vec || op.rn==31 || (op.rn!=op.rt && (op.kind!=HV_MEM_PAIR || op.rn!=op.rt2)));
-    int can_refill = !vec_kind && (!writeback || retry_base) && op.bytes <= 64 && !e->slow_mem;
+    int can_refill = (vec_kind ? fixed_vec && (e->passes & OPT_REFILL) : !writeback || retry_base) &&
+                     op.bytes <= 64 && !e->slow_mem;
     /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 10 align, bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
     uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(host_align ? 1u << 10 : 0) |
                                    (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
                      /* The exact recheck for a page's last 15 bytes costs 6 words in every access's slow path; without it
                         (HV_RECHECK=0, the default) such an access takes the refill, which sends it to the helper. */
-                     .recheck = !(e->passes & OPT_EXACT) && hv_knob[HV_K_RECHECK] && !host_align && op.bytes <= HV_TLB_ADJ + 1, .addr = (uint8_t)addr,
+                     .recheck = addend != T && !(e->passes & OPT_EXACT) && hv_knob[HV_K_RECHECK] && !host_align && op.bytes <= HV_TLB_ADJ + 1, .addr = (uint8_t)addr,
                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
                      .tag_off = tlb + (op.store ? 8 : 0), .retry = retry, .rflags = rflags});
     slow = e->nool - 1;
@@ -1280,7 +1297,7 @@ static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc) {
     }
     /* Single loads and stores take [addr, addend] directly; the rest want the host address in A. */
     int reg_offset = op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_LITERAL || op.kind == HV_MEM_LDRA;
-    if (!reg_offset && !role) put(e, ADD_LSL(A, addr, U, 0));
+    if (!reg_offset && !role) put(e, ADD_LSL(A, addr, addend, 0));
     if (role) {
         int64_t scale = 1ll << op.size;
         int fits = pair ? gimm % scale == 0 && gimm / scale >= -64 && gimm / scale < 64
@@ -2143,9 +2160,21 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
     }
 }
 
-/* After the block, emit each group's fallback. The compact form keeps an
-   immutable instruction snapshot immediately after the ordinary helper
-   descriptor. No additional thunk or relocation is needed. */
+/* A compact burst preserves the opcode snapshot on both fallback paths.
+   The ordinary helper thunk can retry the original guard after a light
+   refill, before the burst has modified any architectural state. */
+static void burst_helper(Emit *e, const Group *g, uint64_t va, unsigned refill) {
+    uint32_t words = (g->compact_count + 1) / 2;
+    put_helper(e, va + 4ull * g->first, g->compact_count, HV_OP_MEM_BURST);
+    uint32_t back = (e->n - 1) - g->retry_at;
+    if (refill && back < (1u << 13))
+        e->pool[e->npool - 1] |= (uint64_t)(refill << 8 | back << 19) << 32;
+    e->pool[e->npool + words - 1] = 0;
+    memcpy(&e->pool[e->npool], g->snapshot, g->compact_count * sizeof(uint32_t));
+    e->npool += words;
+}
+
+/* After the block, emit each group's fallback. */
 static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_t ntrans) {
     e->nogroup = 1;
     for (uint32_t k = 0; k < e->ngrp; k++) {
@@ -2156,13 +2185,35 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
         if (g->compact_count) {
             uint32_t count = g->compact_count;
             uint32_t words = (count + 1) / 2; /* 64-bit pool slots */
+            unsigned span = (unsigned)(g->hi - g->lo);
+            int retry = (e->passes & OPT_NATIVE_MISS) && !e->flat && e->n - g->retry_at < 8180;
+            unsigned copies = 1 + (retry && span > 64);
             if (count > HV_MEM_BURST_MAX || end + 1 != g->first + count ||
-                e->n + 6 > MAX_WORDS || e->nfix + 1 + 2 * e->nool > MAX_LITS ||
-                e->npool + 2 + words + 2 * e->nool > MAX_LITS) return -1;
-            put_helper(e, va + 4ull * g->first, count, HV_OP_MEM_BURST);
-            e->pool[e->npool + words - 1] = 0; /* clear padding for an odd count */
-            memcpy(&e->pool[e->npool], g->snapshot, count * sizeof(uint32_t));
-            e->npool += words;
+                e->n + 16 > MAX_WORDS || e->nfix + copies + 2 * e->nool > MAX_LITS ||
+                e->npool + copies * (2 + words) + 2 * e->nool > MAX_LITS) return -1;
+            /* x6 is still the minimum VA computed by burst_address. The
+               thunk's size field covers 1..64 bytes. For larger groups a
+               separate page-boundary check keeps a true crossing on the
+               precise helper, which commits earlier instructions in order. */
+            uint32_t crossing = 0, flags = 0;
+            if (retry) {
+                if (span > 64) {
+                    put(e, UBFM_X(7, 6, 0, HV_TLB_PAGE_BITS - 1));
+                    put_add_imm(e, 7, 7, span - 1);
+                    crossing = e->n;
+                    put(e, 0x37000007u | HV_TLB_PAGE_BITS << 19); /* tbnz x7,#12 */
+                }
+                unsigned table = !(e->flags & HV_BLOCK_EL1) ? 0 : (e->flags & HV_BLOCK_PAN) ? 2 : 1;
+                flags = (1u << 9) | table << 1 | g->store | ((span > 64 ? 64 : span) - 1) << 3;
+                put(e, MOV_X(7, 6));
+            }
+            burst_helper(e, g, va, flags);
+            if (crossing) {
+                put(e, B_OP);
+                patch_branch(&e->w[e->n - 1], (int64_t)e->after[end] - (e->n - 1));
+                link_here(e, crossing, 0);
+                burst_helper(e, g, va, 0);
+            }
         } else {
             for (uint32_t i = g->first; i <= end; i++) {
                 if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL) return -1;
@@ -2240,6 +2291,10 @@ static unsigned translate_burst(Emit *e,const uint32_t *code,uint32_t left) {
        their compiled copies, and compact only dense same-base runs. */
     if ((e->passes & OPT_COMPACT) && count>=4 && high-low<=512) {
         e->grp[id].compact_count=count;
+        e->grp[id].lo=low;
+        e->grp[id].hi=high;
+        e->grp[id].store=ops[0].store;
+        e->grp[id].retry_at=e->n;
         memcpy(e->grp[id].snapshot,words,count*sizeof(uint32_t));
     }
     int base=ops[0].rn;
@@ -2435,6 +2490,7 @@ static void profile_event(Emit *e, unsigned counter, int scratch) {
 #include "affine_loop.inc"
 #include "counted_loop.inc"
 #include "indexed_loop.inc"
+#include "dependent_loop.inc"
 #include "integer_loop.inc"
 #include "stack_region.inc"
 #include "flow_region.inc"
@@ -2453,6 +2509,7 @@ static unsigned loop_prefix(Emit *e, const uint32_t *code, unsigned max) {
         e->flat || check_exits_always() || e->m->jit.capacity < 4096) return 0;
     if ((e->passes & OPT_AFFINE) && affine_loop(e, code, max)) return 0;
     if ((e->passes & OPT_COUNTED) && counted_loop(e, code, max)) return 0;
+    if ((e->passes & OPT_DEPENDENT) && dependent_loop(e, code, max)) return 0;
     if ((e->passes & OPT_INDEXED) && indexed_loop(e, code, max)) return 0;
     if ((e->passes & OPT_PAGE) && page_loop(e, code, max)) return 0;
     if ((e->passes & OPT_SHADOW) && shadow_loop(e, code, max)) return 0;

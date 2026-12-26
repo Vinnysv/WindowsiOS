@@ -8,6 +8,19 @@
 #include "cpu.h"
 #include "jit_region.h"
 
+/* Per-vCPU counters have one writer. The device counters are serialized
+   by the existing MMIO lock. Telemetry only observes relaxed snapshots. */
+enum {
+    HV_PERF_WALKS, HV_PERF_REFILLS, HV_PERF_SWITCHES, HV_PERF_RESTORED,
+    HV_PERF_COMPACT, HV_PERF_IO_READ_BYTES, HV_PERF_IO_WRITE_BYTES,
+    HV_PERF_IO_DIRECT_BYTES, HV_PERF_IO_HOST_TICKS, HV_PERF_IO_DMA_TICKS,
+    HV_PERF_IO_ERRORS, HV_PERF_IO_COMMANDS, HV_PERF_COUNT
+};
+
+static inline void hv_perf_add(uint64_t *p, unsigned k, uint64_t n) {
+    __atomic_store_n(p+k, __atomic_load_n(p+k, __ATOMIC_RELAXED)+n, __ATOMIC_RELAXED);
+}
+
 /* Guest physical memory: RAM regions backed by host memory, and MMIO regions
    handled by device callbacks. The fast path only ever sees RAM. */
 typedef struct HvRam {
@@ -127,13 +140,21 @@ typedef struct HvStats {
    (here or from another CPU) bumps gen; a stash whose gen moved is dropped. */
 #define HV_STASHES 8
 #define HV_STASH_CAP 1024
+#define HV_WIDE_STASHES 2
+#define HV_WIDE_STASH_CAP HV_TLB_SIZE
+/* A 16-bit code indexes the physical TLB layout, including its unused
+   fourth table. Only three canonical tables ever contain user entries. */
+typedef struct HvUserSlots {
+    uint64_t seen[4 * HV_TLB_SIZE / 64];
+    uint16_t tail[3 * HV_TLB_SIZE - HV_USER_FILLS];
+} HvUserSlots;
 typedef struct HvTlbStash {
     uint64_t ttbr0;      /* the address space (0: empty); read by other CPUs */
     uint32_t gen;        /* bumped by TLBIs (atomic) */
     uint32_t saved_gen;  /* gen when the entries were saved */
     uint32_t n;
     uint64_t used;       /* for replacing the least recently saved */
-    uint16_t *slot;      /* slot << 2 | table, as user_fills */
+    uint16_t *slot;      /* hv_tlb_code, as user_fills */
     HvTlbEntry *ent;
 } HvTlbStash;
 
@@ -186,6 +207,7 @@ typedef struct HvPerCpu {
     uint32_t walk_seq;           /* odd while it walks page tables and fills its TLB (see hv_tlbi_drop_remote_va) */
     uint32_t ijc_seq;            /* odd while it checks a block's mapping in its TLB and caches it (hv_ijc_fill_checked) */
     HvTlbStash stash[HV_STASHES];
+    HvUserSlots *user_slots; /* HV_WIDE_ASID: owner-only extension of user_fills */
     uint64_t stash_clock;
     /* Bloom filters for >4 KB block/large-page descriptors expanded into 4 KB TLB entries,
        so a single by-VA TLBI on a 2 MB / 1 GB / 16 KB / 64 KB mapping drops all sub-pages. */
@@ -194,6 +216,7 @@ typedef struct HvPerCpu {
     uint64_t last_refill_key;
     /* Written by the owning dispatcher, read by tests after the threads join. */
     uint64_t compile_contended, compile_saved, compile_placed;
+    uint64_t perf[HV_PERF_COUNT];
 } HvPerCpu;
 
 #define HV_REQ_TLB_ALL 1u   /* drop the whole TLB and branch cache */
@@ -250,6 +273,7 @@ typedef struct HvMachine {
     uint64_t watch_va;   /* debugging: log every write that touches this guest VA (0: off) */
     uint64_t watch_pa;   /* debugging: the same by physical address */
     HvStats stats;
+    uint64_t perf[HV_PERF_COUNT];
     int chain;               /* block chaining and the indirect-branch cache are enabled */
     uint64_t *slots;         /* chainable exits' targets (0: not chained) */
     uint32_t **slot_site;    /* the B in each exit's stub that chaining rewrites to jump to the target */

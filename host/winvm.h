@@ -55,6 +55,7 @@ void hv_winvm_engine_stats(uint64_t *jit_used_bytes, uint64_t *jit_cap_bytes,
                            uint64_t *jit_full_flushes, uint64_t *wfi_ticks,
                            uint64_t *bank_rotations, uint64_t *bank_retained);
 void hv_winvm_profile(uint64_t totals[HV_PROF_COUNT]);
+void hv_winvm_memory_io_profile(uint64_t totals[HV_PERF_COUNT]);
 int hv_winvm_share_up(void);
 
 HvMachine *hv_winvm_machine(void);

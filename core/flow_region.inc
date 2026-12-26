@@ -64,6 +64,11 @@ static unsigned flow_region(Emit *e, const uint32_t *code, unsigned max) {
                 HvMemOp op;
                 if (hv_mem_decode(w, &op) || (op.kind != HV_MEM_SINGLE && op.kind != HV_MEM_PAIR))
                     break;
+                /* Let stack_region and translate_burst retain their native
+                   frame and streaming paths across grouped accesses. */
+                if ((e->passes & OPT_NATIVE_MISS) &&
+                    (op.rn == 31 || op.vec || op.mode != HV_ADDR_OFFSET || accesses > 2))
+                    return 0;
             }
             plain = 0;
         } else if (k == HV_INSN_PCREL || k == HV_INSN_PREFETCH) plain = 0;

@@ -99,15 +99,22 @@ static int init_rest(HvMachine *m) {
     pthread_mutex_init(&m->tr_mu, NULL);
     pthread_mutex_init(&m->stw_mu, NULL);
     pthread_cond_init(&m->stw_cv, NULL);
+    const char *wide_asid = getenv("HV_WIDE_ASID");
+    int wide = wide_asid && atoi(wide_asid) != 0;
     for (int i = 0; i < HV_MAX_CPUS; i++) { /* untouched pages cost nothing, so every CPU gets its tables now */
         HvPerCpu *p = &m->percpu[i];
         p->ijc = calloc(HV_IJC_TABLES * HV_IJC_TABLE_BYTES / 8, 8);
         p->ucode = calloc(1u << HV_UCODE_BITS, 8);
         p->cid_chunks = calloc(65536, sizeof *p->cid_chunks);
         if (!p->ijc || !p->ucode || !p->cid_chunks) return -1;
+        if (wide) {
+            p->user_slots = calloc(1, sizeof *p->user_slots);
+            if (!p->user_slots) return -1;
+        }
         for (int k = 0; k < HV_STASHES; k++) {
-            p->stash[k].slot = calloc(HV_STASH_CAP, sizeof *p->stash[k].slot);
-            p->stash[k].ent = calloc(HV_STASH_CAP, sizeof *p->stash[k].ent);
+            size_t cap = wide && k >= HV_STASHES - HV_WIDE_STASHES ? HV_WIDE_STASH_CAP : HV_STASH_CAP;
+            p->stash[k].slot = calloc(cap, sizeof *p->stash[k].slot);
+            p->stash[k].ent = calloc(cap, sizeof *p->stash[k].ent);
             if (!p->stash[k].slot || !p->stash[k].ent) return -1;
         }
         pthread_mutex_init(&p->wake_mu, NULL);
@@ -280,6 +287,7 @@ void hv_machine_free(HvMachine *m) {
         free(m->percpu[i].ijc);
         free(m->percpu[i].ucode);
         free(m->percpu[i].cid_chunks);
+        free(m->percpu[i].user_slots);
         for (int k = 0; k < HV_STASHES; k++) {
             free(m->percpu[i].stash[k].slot);
             free(m->percpu[i].stash[k].ent);

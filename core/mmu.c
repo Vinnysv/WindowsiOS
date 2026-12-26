@@ -35,6 +35,7 @@ static int read_desc(HvMachine *m, uint64_t pa, uint64_t *out) {
 }
 
 void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
+    if (acc != HV_ACC_EXEC && cpu->pc_state) hv_perf_add(cpu->pc_state->perf, HV_PERF_WALKS, 1);
     *out = (HvWalk){0};
     uint64_t sctlr = cpu->sctlr_el1;
     if (!(sctlr & 1)) {
@@ -162,6 +163,36 @@ static inline void clear_entry(HvCpu *cpu, HvTlbEntry *e) {
     memset(e, 0x80, sizeof *e);
 }
 
+/* A locally or remotely invalidated entry can stay in this list. Reusing
+   a slot does not require another entry because we always check its live
+   tags before saving or clearing it. Remote TLBIs never touch the list. */
+static inline HvUserSlots *user_slots(HvCpu *cpu) {
+    return cpu->pc_state ? cpu->pc_state->user_slots : NULL;
+}
+
+static inline void note_user_slot(HvCpu *cpu, uint16_t code) {
+    HvUserSlots *wide = user_slots(cpu);
+    uint32_t n = cpu->nuser_fills;
+    if (wide) {
+        uint64_t bit = 1ull << (code & 63);
+        uint64_t *word = &wide->seen[code >> 6];
+        if (*word & bit) return;
+        *word |= bit;
+        if (n >= HV_USER_FILLS) {
+            /* At most three tables of distinct canonical TLB entries. */
+            wide->tail[n - HV_USER_FILLS] = code;
+            cpu->nuser_fills = n + 1;
+            return;
+        }
+    }
+    if (n < HV_USER_FILLS) cpu->user_fills[n] = code;
+    if (n <= HV_USER_FILLS) cpu->nuser_fills = n + 1;
+}
+
+static inline uint16_t user_slot(HvCpu *cpu, HvUserSlots *wide, uint32_t index) {
+    return index < HV_USER_FILLS ? cpu->user_fills[index] : wide->tail[index - HV_USER_FILLS];
+}
+
 void hv_tlb_flush(HvCpu *cpu) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     if (cpu->m) cpu->m->stats.reset_why[0]++;
@@ -172,6 +203,8 @@ void hv_tlb_flush(HvCpu *cpu) {
     cpu->nkernel_fills = 0;
     hv_tlb_stash_drop(cpu, -1);
     if (cpu->pc_state) {
+        HvUserSlots *wide = user_slots(cpu);
+        if (wide) memset(wide->seen, 0, sizeof wide->seen);
         memset(cpu->pc_state->large_2m_bloom, 0, sizeof cpu->pc_state->large_2m_bloom);
         memset(cpu->pc_state->large_big_bloom, 0, sizeof cpu->pc_state->large_big_bloom);
     }
@@ -384,9 +417,12 @@ void hv_tlb_flush_user(HvCpu *cpu) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;
-    if (n <= HV_USER_FILLS) {
+    HvUserSlots *wide = user_slots(cpu);
+    if (wide || n <= HV_USER_FILLS) {
         for (uint32_t k = 0; k < n; k++) {
-            HvTlbEntry *e = &cpu->tlb[0] + cpu->user_fills[k];
+            uint16_t code = user_slot(cpu, wide, k);
+            if (wide) wide->seen[code >> 6] = 0;
+            HvTlbEntry *e = &cpu->tlb[0] + code;
             uint64_t tag = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ : e->exec_tag != HV_TLB_INVALID ? hv_exec_key(e->exec_tag, e->addend) : e->write_tag + HV_TLB_ADJ;
             if (e->read_tag != HV_TLB_INVALID || e->exec_tag != HV_TLB_INVALID || e->write_tag != HV_TLB_INVALID) if (!((tag >> 55) & 1)) clear_entry(cpu, e); /* the slot may hold a kernel page by now */
         }
@@ -404,14 +440,15 @@ void hv_tlb_flush_user(HvCpu *cpu) {
    flush that fall in it (all of them if there were too many to list). */
 void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
     uint32_t n = cpu->nuser_fills;
-    if (n > HV_USER_FILLS) {
+    HvUserSlots *wide = user_slots(cpu);
+    if (!wide && n > HV_USER_FILLS) {
         hv_tlb_flush_user(cpu);
         return;
     }
     if (cpu->m) if (cpu->m->stats_interval) cpu->m->stats.tlb_range_flushes++;
     uint64_t lo = va & 0x00ffffffffffffffull;
     for (uint32_t k = 0; k < n; k++) {
-        HvTlbEntry *e = &cpu->tlb[0] + cpu->user_fills[k];
+        HvTlbEntry *e = &cpu->tlb[0] + user_slot(cpu, wide, k);
         if (e->read_tag == HV_TLB_INVALID && e->exec_tag == HV_TLB_INVALID && e->write_tag == HV_TLB_INVALID) continue;
         uint64_t tag = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ : e->exec_tag != HV_TLB_INVALID ? hv_exec_key(e->exec_tag, e->addend) : e->write_tag + HV_TLB_ADJ;
         if ((tag >> 55) & 1) continue; /* the slot holds a kernel page by now */
@@ -751,8 +788,7 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
     uint32_t slot = (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     HvTlbEntry *e = hv_tlb_ent(cpu, slot, table);
     if (!((page_va >> 55) & 1)) {
-        if (cpu->nuser_fills < HV_USER_FILLS) cpu->user_fills[cpu->nuser_fills] = (uint16_t)hv_tlb_code(slot, table);
-        if (cpu->nuser_fills <= HV_USER_FILLS) cpu->nuser_fills++;
+        note_user_slot(cpu, (uint16_t)hv_tlb_code(slot, table));
     } else {
         if (cpu->nkernel_fills < HV_KERNEL_FILLS) cpu->kernel_fills[cpu->nkernel_fills] = (uint16_t)hv_tlb_code(slot, table);
         if (cpu->nkernel_fills <= HV_KERNEL_FILLS) cpu->nkernel_fills++;
@@ -913,6 +949,7 @@ int hv_tlb_refill(HvCpu *cpu, uint64_t va, uint32_t flags) {
     if (w.fsc) return 1;
     HvTlbEntry *e = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), table);
     uint64_t tag = write ? e->write_tag : e->read_tag;
+    if (cpu->pc_state) hv_perf_add(cpu->pc_state->perf, HV_PERF_REFILLS, 1);
     if (cpu->m->stats_interval) cpu->m->stats.refills++;
     return tag != HV_TLB_INVALID && tag + HV_TLB_ADJ == (va & ~(uint64_t)PAGE_MASK) ? 0 : 1;
 }
@@ -1119,6 +1156,27 @@ static HvRam *ram_of_host(HvMachine *m, const uint8_t *host) {
     return NULL;
 }
 
+/* Keep two large working sets without displacing small ones. The incoming
+   key remains reserved until it has been checked for a pending TLBI. */
+static HvTlbStash *select_stash(HvPerCpu *p, uint32_t n, uint64_t old, uint64_t now) {
+    if (!old || !n) return NULL;
+    int first = 0, end = HV_STASHES;
+    if (p->user_slots) {
+        if (n > HV_WIDE_STASH_CAP) return NULL;
+        if (n > HV_STASH_CAP) first = HV_STASHES - HV_WIDE_STASHES;
+        else end = HV_STASHES - HV_WIDE_STASHES;
+    } else if (n > HV_STASH_CAP) return NULL;
+    HvTlbStash *victim = NULL, *empty = NULL;
+    for (int i = first; i < end; i++) {
+        HvTlbStash *s = &p->stash[i];
+        uint64_t key = __atomic_load_n(&s->ttbr0, __ATOMIC_RELAXED);
+        if (key == old) return s;
+        if (!key && !empty) empty = s;
+        if ((!p->user_slots || key != now) && (!victim || s->used < victim->used)) victim = s;
+    }
+    return empty ? empty : victim;
+}
+
 /* Active user key (hv_mmu_ukey) went from old to now: keep old's user entries
    aside, drop them from the TLB, and bring back now's if they were kept and no
    TLBI touched them since. */
@@ -1126,6 +1184,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     HvPerCpu *p = cpu->pc_state;
     HvMachine *m = cpu->m;
     if (old == now) return;
+    if (p) hv_perf_add(p->perf, HV_PERF_SWITCHES, 1);
     static int no_stash = -1; /* HV_NO_STASH: a switch just drops the user entries */
     if (no_stash < 0) no_stash = getenv("HV_NO_STASH") != NULL;
     if (!p || !m || m->watch_va || m->watch_pa || no_stash) {
@@ -1136,26 +1195,19 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
     m->stats.tlb_flushes++;
     uint32_t n = cpu->nuser_fills;
     cpu->nuser_fills = 0;
-    HvTlbStash *s = NULL;
-    if (old && n > 0 && n <= HV_STASH_CAP) {
-        for (int i = 0; i < HV_STASHES && !s; i++)
-            if (p->stash[i].ttbr0 == old) s = &p->stash[i];
-        for (int i = 0; i < HV_STASHES && !s; i++)
-            if (!p->stash[i].ttbr0) s = &p->stash[i];
-        if (!s) {
-            s = &p->stash[0];
-            for (int i = 1; i < HV_STASHES; i++)
-                if (p->stash[i].used < s->used) s = &p->stash[i];
-        }
+    HvUserSlots *wide = user_slots(cpu);
+    HvTlbStash *s = select_stash(p, n, old, now);
+    if (s) {
         __atomic_store_n(&s->ttbr0, old, __ATOMIC_SEQ_CST);
         s->saved_gen = __atomic_load_n(&s->gen, __ATOMIC_SEQ_CST);
         s->used = ++p->stash_clock;
         if (m->stats_interval) m->stats.stash_saves++;
     }
     uint32_t k = 0;
-    if (n <= HV_USER_FILLS) {
+    if (wide || n <= HV_USER_FILLS) {
         for (uint32_t i = 0; i < n; i++) {
-            uint16_t code = cpu->user_fills[i];
+            uint16_t code = user_slot(cpu, wide, i);
+            if (wide) wide->seen[code >> 6] = 0;
             HvTlbEntry *e = &cpu->tlb[0] + code;
             if (!user_entry(e)) continue; /* the slot may hold a kernel page by now */
             if (s) {
@@ -1185,7 +1237,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
                 HvTlbEntry *e = &cpu->tlb[0] + r->slot[j];
                 *e = r->ent[j];
                 mirror_read(cpu, e);
-                cpu->user_fills[cpu->nuser_fills++] = r->slot[j];
+                note_user_slot(cpu, r->slot[j]);
                 if (e->write_tag != HV_TLB_INVALID) {
                     const uint8_t *host = (const uint8_t *)(uintptr_t)(e->write_tag + HV_TLB_ADJ + e->addend);
                     HvRam *ram = ram_of_host(m, host);
@@ -1193,6 +1245,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
                     else write_guard(cpu, ram, (uint64_t)(host - ram->host) >> HV_TLB_PAGE_BITS, r->slot[j], e);
                 }
             }
+            hv_perf_add(p->perf, HV_PERF_RESTORED, r->n);
             if (m->stats_interval) m->stats.stash_hits++;
             if (m->stats_interval) m->stats.stash_entries += r->n;
             break;

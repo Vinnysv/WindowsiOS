@@ -147,9 +147,9 @@ typedef struct HvCpu {
     uint64_t asid0_ttbr0;    /* TTBR0 BADDR last bound to ASID 0 (guards ASID-less guests) */
     int asid0_used;          /* whether any user IJC entry filled under ASID 0 */
     uint64_t timer_due;      /* host time this CPU's timer next fires (the dispatcher's last tick said), 0: none */
-    /* TLB slots (table << HV_TLB_BITS | index) filled with user addresses since the
-       last user flush, so a context switch clears those instead of scanning all
-       three tables. More than HV_USER_FILLS means: scan. */
+    /* User TLB slot codes since the last switch or flush. On overflow,
+       the legacy path scans all three tables. HV_WIDE_ASID tracks distinct
+       slots and continues this list in pc_state->user_slots->tail. */
 #define HV_USER_FILLS 2048
     uint16_t user_fills[HV_USER_FILLS];
     uint32_t nuser_fills;

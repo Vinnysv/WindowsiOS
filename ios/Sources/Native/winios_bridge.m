@@ -654,12 +654,14 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     uint64_t jitUsedBytes = 0, jitCapBytes = 0, jitFullFlushes = 0, wfiTicks = 0;
     uint64_t bankRotations = 0, bankRetained = 0;
     uint64_t profile[HV_PROF_COUNT] = {0};
+    uint64_t perf[HV_PERF_COUNT] = {0};
     double wfiIdlePct = _lastWfiIdlePct;
     if (running) {
         hv_winvm_usb_stats(&kbdReady, &tabReady, &usbDelivered);
         hv_winvm_engine_stats(&jitUsedBytes, &jitCapBytes, &jitFullFlushes, &wfiTicks,
                               &bankRotations, &bankRetained);
         hv_winvm_profile(profile);
+        hv_winvm_memory_io_profile(perf);
         uint64_t nowMach = mach_absolute_time();
         if (_lastMachTicks > 0 && nowMach > _lastMachTicks && wfiTicks >= _lastWfiTicks && _configuredCPUs > 0) {
             double pct = 100.0 * (double)(wfiTicks - _lastWfiTicks) /
@@ -706,6 +708,18 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"translate_ticks: %llu\n"
         @"dispatch_entries: %llu\n"
         @"placed_bytes: %llu\n"
+        @"perf_walks: %llu\n"
+        @"perf_refills: %llu\n"
+        @"perf_switches: %llu\n"
+        @"perf_restored: %llu\n"
+        @"perf_compact: %llu\n"
+        @"perf_io_read_bytes: %llu\n"
+        @"perf_io_write_bytes: %llu\n"
+        @"perf_io_direct_bytes: %llu\n"
+        @"perf_io_host_ticks: %llu\n"
+        @"perf_io_dma_ticks: %llu\n"
+        @"perf_io_errors: %llu\n"
+        @"perf_io_commands: %llu\n"
         @"wfi_idle_pct: %.1f\n"
         @"thermal_state: %ld\n"
         @"low_power_mode: %d\n"
@@ -742,6 +756,18 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         profile[HV_PROF_TRANSLATE_TICKS],
         profile[HV_PROF_DISPATCH_ENTRIES],
         profile[HV_PROF_PLACED_BYTES],
+        perf[HV_PERF_WALKS],
+        perf[HV_PERF_REFILLS],
+        perf[HV_PERF_SWITCHES],
+        perf[HV_PERF_RESTORED],
+        perf[HV_PERF_COMPACT],
+        perf[HV_PERF_IO_READ_BYTES],
+        perf[HV_PERF_IO_WRITE_BYTES],
+        perf[HV_PERF_IO_DIRECT_BYTES],
+        perf[HV_PERF_IO_HOST_TICKS],
+        perf[HV_PERF_IO_DMA_TICKS],
+        perf[HV_PERF_IO_ERRORS],
+        perf[HV_PERF_IO_COMMANDS],
         wfiIdlePct,
         (long)thermalState,
         lowPowerMode,

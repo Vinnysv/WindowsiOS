@@ -62,6 +62,7 @@ static int run(HvCpu *cpu, Shape op, unsigned store, unsigned lane, enum Mapping
     m.slow_mem = cpu == &scalar;
     hv_flush_blocks(&m);
     hv_cpu_reset(cpu, &m);
+    cpu->pc_state->last_refill_key = 0; /* independent cold translation for each case */
     seed_cpu(cpu, 9123, DATA + 512);
     cpu->pc = PC;
     cpu->el = cpu->spsel = 0;
@@ -100,7 +101,9 @@ static void check(Shape op, unsigned store, unsigned lane, enum Mapping map) {
     uint64_t before = m.stats.helper[HV_OP_MEM_BURST];
     bad |= run(&fast, op, store, lane, map);
     uint64_t calls = m.stats.helper[HV_OP_MEM_BURST] - before;
-    int miss = lane < length;
+    /* A cold, fully mapped page must refill and retry the native group.
+       A genuine cross-page access still needs the compact interpreter. */
+    int miss = lane < length && !(map == SPLIT && lane == 0);
     if (calls == 1) ++covered;
     if (require_burst) bad |= calls != (unsigned)miss;
     bad |= compare_cpus("burst", &scalar, &fast);
@@ -155,6 +158,7 @@ int main(void) {
                     check(shapes[k], store, i, DENIED);
                 }
                 check(shapes[k], store, length / 2, SPLIT);
+                check(shapes[k], store, 0, SPLIT);
                 check(shapes[k], store, length, SPLIT);
             }
         }

@@ -556,6 +556,7 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
         reg_hist[(info->insn >> 5) & 0xffff] += info->op == HV_OP_MRS ? 1 : 1ull << 32;
     switch (info->op) {
     case HV_OP_MEM_BURST: {
+        if (cpu->pc_state) hv_perf_add(cpu->pc_state->perf, HV_PERF_COMPACT, 1);
         /* The block's pool stays live until this CPU has left guest code.
            Read the copied words here, never refetch from mutable guest RAM.
            hv_mem_emulate commits successful accesses and writebacks one

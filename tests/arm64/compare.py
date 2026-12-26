@@ -1,4 +1,4 @@
-"""Compare a candidate ARM64 engine against build 108 in paired ABBA runs."""
+"""Compare a candidate ARM64 engine against build 109 in paired ABBA runs."""
 import argparse
 import math
 import os
@@ -106,7 +106,7 @@ def compare(current, frozen, rounds, suite, settings):
                 if checks != reference:
                     raise SystemExit(f"{program} inconsistent results {checks} vs {reference}")
             pairs.append(pair)
-    print("workload          108 ms    new ms     paired gain     min to max     new/native")
+    print("workload          109 ms    new ms     paired gain     min to max     new/native")
     factors = {}
     for name in pairs[0][False]:
         a = [p[False][name][1] for p in pairs]
@@ -126,7 +126,7 @@ def compare(current, frozen, rounds, suite, settings):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bench", type=Path)
-    parser.add_argument("bench108", type=Path)
+    parser.add_argument("bench109", type=Path)
     parser.add_argument("rounds", nargs="?", type=int, default=2)
     parser.add_argument("--passes", type=lambda s: int(s, 0),
                         help="override HV_TRANSLATION_PASSES for the candidate")
@@ -147,8 +147,8 @@ if __name__ == "__main__":
     print(f"ARM runner throughput, median of {2 * args.rounds} adjacent comparisons per workload")
     if settings:
         print("Candidate overrides " + " ".join(f"{k}={v}" for k, v in settings.items()))
-    current, frozen = args.bench.resolve(), args.bench108.resolve()
+    current, frozen = args.bench.resolve(), args.bench109.resolve()
     for suite in ([args.suite] if args.suite else SUITES):
         compare(current if suite == "bench" else current.with_name(suite),
-                frozen if suite == "bench" else frozen.with_name(suite + "108"),
+                frozen if suite == "bench" else frozen.with_name(suite + "109"),
                 args.rounds, suite, settings)

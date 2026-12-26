@@ -457,3 +457,13 @@ void hv_winvm_profile(uint64_t totals[HV_PROF_COUNT]) {
         for (int k = 0; k < HV_PROF_COUNT; ++k)
             totals[k] += __atomic_load_n(&cpus[i].profile[k], __ATOMIC_RELAXED);
 }
+
+void hv_winvm_memory_io_profile(uint64_t totals[HV_PERF_COUNT]) {
+    /* Device counters belong to the machine. Add each CPU's local work
+       once, leaving the independent counters live across samples. */
+    for (int k = 0; k < HV_PERF_COUNT; ++k)
+        totals[k] = __atomic_load_n(&m.perf[k], __ATOMIC_RELAXED);
+    for (int i = 0; i < ncpus; ++i)
+        for (int k = 0; k < HV_PERF_COUNT; ++k)
+            totals[k] += __atomic_load_n(&m.percpu[i].perf[k], __ATOMIC_RELAXED);
+}

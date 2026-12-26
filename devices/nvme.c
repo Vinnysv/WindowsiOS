@@ -1,8 +1,10 @@
 #include "nvme.h"
 
+#include <mach/mach_time.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/uio.h>
 
 #define NVME_BAR_SIZE 0x4000
 #define NVME_MAX_XFER (2u << 20) /* 2 MB MDTS */
@@ -90,6 +92,8 @@ static int nvme_dma_prp(HvNvme *nv, uint64_t prp1, uint64_t prp2, void *buf, uin
     }
     return 0;
 }
+
+#include "nvme_plan.inc"
 
 static void nvme_update_intx(HvNvme *nv) {
     if (hv_pci_msix_enabled(&nv->pci)) {
@@ -373,6 +377,63 @@ static uint8_t *ensure_io_buf(HvNvme *nv, uint32_t bytes) {
     return nb;
 }
 
+/* Bounds in sectors first so neither the byte offset nor the range can wrap. */
+static int nvme_lba_range(HvNvme *nv, const NvmeCmd *cmd, uint64_t *off, uint32_t *bytes) {
+    uint64_t slba = ((uint64_t)cmd->cdw11 << 32) | cmd->cdw10;
+    uint32_t nlb = (cmd->cdw12 & 0xffff) + 1u;
+    uint64_t sectors = nv->disk->size / 512u;
+    if (slba >= sectors || nlb > sectors - slba) return -1;
+    *off = slba * 512u;
+    *bytes = nlb * 512u;
+    return 0;
+}
+
+/* nv->mu covers the complete transfer including DMA visibility, completions
+   and interrupts. Choose the buffered path only before any host I/O. */
+static uint16_t nvme_transfer(HvNvme *nv, const NvmeCmd *cmd, uint64_t *host_ticks) {
+    uint64_t off;
+    uint32_t bytes;
+    if (nvme_lba_range(nv, cmd, &off, &bytes) || bytes > NVME_MAX_XFER)
+        return 0x0080; /* LBA Out of Range */
+    int write_op = cmd->opc == 0x01;
+    HvNvmePlan *plan = nv->plan;
+    if (plan && !cmd->fuse_psdt && !cmd->mptr &&
+        nvme_plan(nv, cmd->prp1, cmd->prp2, bytes, plan)) {
+        uint64_t done = 0;
+        uint64_t start = mach_absolute_time();
+        int rc = hv_disk_iov(nv->disk, off, plan->iov, plan->count, write_op, &done);
+        *host_ticks = mach_absolute_time() - start;
+        if (!write_op) {
+            /* A short transfer can have updated a prefix of the guest
+               buffers even on error. Invalidate exactly those pages before
+               notifying the guest. Never restart a partial write. */
+            uint64_t left = done;
+            for (int i = 0; left && i < plan->count; i++) {
+                uint64_t len = plan->iov[i].iov_len;
+                if (len > left) len = left;
+                hv_dma_written(nv->m, plan->pa[i], len);
+                left -= len;
+            }
+        }
+        if (rc || done != bytes) return 0x0004;
+        hv_perf_add(nv->m->perf, HV_PERF_IO_DIRECT_BYTES, bytes);
+    } else {
+        uint8_t *buf = ensure_io_buf(nv, bytes);
+        if (!buf) return 0x0004;
+        if (write_op && nvme_dma_prp(nv, cmd->prp1, cmd->prp2, buf, bytes, 0)) return 0x0004;
+        uint64_t start = mach_absolute_time();
+        int rc = write_op ? hv_disk_write(nv->disk, off, buf, bytes)
+                          : hv_disk_read(nv->disk, off, buf, bytes);
+        *host_ticks = mach_absolute_time() - start;
+        if (rc) return 0x0004;
+        if (!write_op && nvme_dma_prp(nv, cmd->prp1, cmd->prp2, buf, bytes, 1)) return 0x0004;
+    }
+    if (write_op) nv->wr_bytes += bytes;
+    else nv->rd_bytes += bytes;
+    hv_perf_add(nv->m->perf, write_op ? HV_PERF_IO_WRITE_BYTES : HV_PERF_IO_READ_BYTES, bytes);
+    return 0;
+}
+
 static void process_io_cmd(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, const NvmeCmd *cmd) {
     uint16_t status = 0;
 
@@ -387,42 +448,19 @@ static void process_io_cmd(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, const NvmeCm
         break;
     case 0x01:   /* Write */
     case 0x02: { /* Read */
-        uint64_t slba = ((uint64_t)cmd->cdw11 << 32) | cmd->cdw10;
-        uint32_t nlb = (cmd->cdw12 & 0xffff) + 1u;
-        uint64_t off = slba * 512ull;
-        uint32_t bytes = nlb * 512u;
-        if (bytes > NVME_MAX_XFER || off + bytes > nv->disk->size) {
-            status = 0x0080; /* LBA Out of Range */
-            break;
-        }
-        uint8_t *buf = ensure_io_buf(nv, bytes);
-        if (!buf) {
-            status = 0x0004;
-            break;
-        }
-        if (cmd->opc == 0x02) {
-            if (hv_disk_read(nv->disk, off, buf, bytes) != 0 ||
-                nvme_dma_prp(nv, cmd->prp1, cmd->prp2, buf, bytes, 1) != 0) {
-                status = 0x0004;
-            } else {
-                nv->rd_bytes += bytes;
-            }
-        } else {
-            if (nvme_dma_prp(nv, cmd->prp1, cmd->prp2, buf, bytes, 0) != 0 ||
-                hv_disk_write(nv->disk, off, buf, bytes) != 0) {
-                status = 0x0004;
-            } else {
-                nv->wr_bytes += bytes;
-            }
-        }
+        uint64_t start = mach_absolute_time(), host_ticks = 0;
+        status = nvme_transfer(nv, cmd, &host_ticks);
+        uint64_t elapsed = mach_absolute_time() - start;
+        hv_perf_add(nv->m->perf, HV_PERF_IO_COMMANDS, 1);
+        hv_perf_add(nv->m->perf, HV_PERF_IO_HOST_TICKS, host_ticks);
+        hv_perf_add(nv->m->perf, HV_PERF_IO_DMA_TICKS, elapsed - host_ticks);
+        if (status) hv_perf_add(nv->m->perf, HV_PERF_IO_ERRORS, 1);
         break;
     }
     case 0x08: { /* Write Zeroes */
-        uint64_t slba = ((uint64_t)cmd->cdw11 << 32) | cmd->cdw10;
-        uint32_t nlb = (cmd->cdw12 & 0xffff) + 1u;
-        uint64_t off = slba * 512ull;
-        uint32_t bytes = nlb * 512u;
-        if (off + bytes > nv->disk->size) {
+        uint64_t off;
+        uint32_t bytes;
+        if (nvme_lba_range(nv, cmd, &off, &bytes)) {
             status = 0x0080;
             break;
         }
@@ -590,7 +628,14 @@ static void nvme_bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t val, uns
 }
 
 HvNvme *hv_nvme_create(HvMachine *m, HvPcie *bus, HvDisk *disk, const char *serial) {
-    HvNvme *nv = calloc(1, sizeof *nv);
+    /* A single allocation keeps planner lifetime identical to the controller.
+       HV_NVME_DIRECT=0 selects buffered transfers for paired tests. */
+    typedef struct { HvNvme controller; HvNvmePlan plan; } Controller;
+    const char *direct = getenv("HV_NVME_DIRECT");
+    Controller *storage = calloc(1, sizeof *storage);
+    if (!storage) return NULL;
+    HvNvme *nv = &storage->controller;
+    if (!direct || atoi(direct)) nv->plan = &storage->plan;
     nv->m = m;
     nv->disk = disk;
     if (serial) snprintf(nv->serial, sizeof nv->serial, "%s", serial);

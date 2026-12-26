@@ -2,7 +2,7 @@ name: ARM64 translator checks
 on:
   push:
     branches: [cpu-scaling]
-    paths: ['.github/workflows/armtest.yml', 'core/**', 'host/enter.S', 'devices/gicv3.*', 'tests/**', 'tools/bench/bench.cpp']
+    paths: ['.github/workflows/armtest.yml', 'core/**', 'host/enter.S', 'host/disk.*', 'devices/gicv3.*', 'devices/nvme*', 'devices/pcie.*', 'tests/**', 'tools/bench/bench.cpp']
   workflow_dispatch:
 permissions:
   contents: read
@@ -20,7 +20,13 @@ jobs:
         with:
           persist-credentials: false
           ref: df3d46e1e0b5f952ca1e6fedb0ea04248288789b
-          path: build/frozen
+          path: build/frozen108
+      - name: Check out the build 109 CPU control
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 474474948b0d057a32b968b19ca9f9f3e47b8e27
+          path: build/frozen109
       - name: Run native comparisons and engine regressions
         env:
           COMPARE_FROZEN: '1'

@@ -37,6 +37,7 @@ $(B)/fb_metal.o: devices/fb_metal.m devices/*.h core/*.h host/*.h | $(B)
 $(B)/main_mac.o: host/main_mac.m host/*.h core/*.h devices/*.h | $(B)
 	$(CC) $(OBJCFLAGS) -c $< -o $@
 $(B)/translate.o: $(wildcard core/*.inc)
+$(B)/nvme.o: devices/nvme_plan.inc
 $(B)/%.o: core/%.c core/*.h host/*.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
 $(B)/%.o: host/%.c host/*.h core/*.h devices/*.h | $(B)
@@ -88,6 +89,7 @@ $(IB)/core/mmu.o: core/mmu.c core/*.h host/*.h devices/*.h
 	@mkdir -p $(dir $@)
 	$(IOS_CC) $(IOS_CFLAGS) -mgeneral-regs-only -c $< -o $@
 $(IB)/core/translate.o: $(wildcard core/*.inc)
+$(IB)/devices/nvme.o: devices/nvme_plan.inc
 $(IB)/%.o: %.c core/*.h host/*.h devices/*.h
 	@mkdir -p $(dir $@)
 	$(IOS_CC) $(IOS_CFLAGS) -c $< -o $@
