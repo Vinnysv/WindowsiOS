@@ -9,6 +9,7 @@ final class LocalExternalDisplayDelegate: UIResponder, UIWindowSceneDelegate {
     func scene(_ scene: UIScene, willConnectTo session: UISceneSession,
                options connectionOptions: UIScene.ConnectionOptions) {
         guard let scene = scene as? UIWindowScene else { return }
+        scene.screen.overscanCompensation = .none // a monitor shows every pixel
         let window = UIWindow(windowScene: scene)
         let controller = UIViewController()
         controller.view = ExternalWindowsCanvas()
@@ -37,6 +38,7 @@ private final class ExternalWindowsCanvas: UIView {
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
         metalLayer.contentsGravity = .resizeAspect
+        metalLayer.maximumDrawableCount = 2 // no frame waits behind another
         NotificationCenter.default.addObserver(self, selector: #selector(screenModeChanged),
                                                name: UIScreen.modeDidChangeNotification, object: nil)
     }

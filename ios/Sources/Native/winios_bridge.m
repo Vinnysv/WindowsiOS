@@ -9,6 +9,7 @@
 #include "share.h"
 #include "winios_jit.h"
 #include "winvm.h"
+#import "WinDockInput.h"
 #if TARGET_OS_IPHONE
 #include "gpu_link.h"
 #endif
@@ -119,6 +120,9 @@ static unsigned guest_cpu_count(NSString *profile) {
 
 static unsigned display_frame_limit(NSProcessInfoThermalState state, BOOL lowPowerMode) {
     if ([NSUserDefaults.standardUserDefaults boolForKey:@"windows.fixed60"]) return 60;
+    /* On a monitor a lower rate is felt directly as mouse lag. */
+    if (atomic_load_explicit(&active_output_size, memory_order_relaxed))
+        return state == NSProcessInfoThermalStateCritical ? 30 : 60;
     NSString *profile = performance_profile();
     BOOL cooler = [profile isEqualToString:@"cooler"];
     BOOL faster = [profile isEqualToString:@"faster"] || [profile isEqualToString:@"faster5"] ||
@@ -127,8 +131,7 @@ static unsigned display_frame_limit(NSProcessInfoThermalState state, BOOL lowPow
         case NSProcessInfoThermalStateNominal:
             if (lowPowerMode || cooler) return 30;
             if (!faster) return 45;
-            return atomic_load_explicit(&high_refresh_3d, memory_order_relaxed) &&
-                   !atomic_load_explicit(&active_output_size, memory_order_relaxed) ? 120 : 60;
+            return atomic_load_explicit(&high_refresh_3d, memory_order_relaxed) ? 120 : 60;
         case NSProcessInfoThermalStateFair: return lowPowerMode || cooler ? 30 : faster ? 45 : 35;
         case NSProcessInfoThermalStateSerious: return 30;
         case NSProcessInfoThermalStateCritical: return 15;
@@ -368,6 +371,9 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     if (_vmRunning && hv_winvm_display_size(&w, &h) == 0) return h;
     return 0;
 }
+
+- (uint32_t)monitorWidth { return atomic_load(&active_output_size) >> 16; }
+- (uint32_t)monitorHeight { return atomic_load(&active_output_size) & 0xffffu; }
 
 - (uint64_t)presentedFrames {
     return _vmRunning ? hv_winvm_display_frames() : 0;
@@ -1071,6 +1077,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
             displayStats.direct_coalesced-_dockBase.direct_coalesced];
         [record writeToFile:[[self documentsPath] stringByAppendingPathComponent:@"dock_status.txt"]
                  atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [WinDockInput.shared.record writeToFile:[[self documentsPath] stringByAppendingPathComponent:@"dock_input.txt"]
+                                     atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }
 }
 

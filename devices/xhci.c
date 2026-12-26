@@ -855,6 +855,7 @@ static void reset(HvXhci *x) {
     ports_connect_init(x);
     x->mhead = x->mtail = 0;
     x->mouse_buttons = 0;
+    x->mouse_moving = 0;
     x->gamepad_head = x->gamepad_tail = 0;
     if (x->gamepad_connected) {
         memcpy(x->gamepad_reports[x->gamepad_tail++], x->gamepad_state, sizeof x->gamepad_state);
@@ -1058,6 +1059,24 @@ void hv_xhci_mouse(HvXhci *x,int dx,int dy,uint8_t buttons,int8_t wheel) {
     int16_t ax=dx>32767 ? 32767 : dx< -32767 ? -32767 : dx;
     int16_t ay=dy>32767 ? 32767 : dy< -32767 ? -32767 : dy;
     pthread_mutex_lock(&x->mu);
+    /* Add motion the guest hasn't collected yet to the newest report, so a
+       busy guest gets the whole distance at once instead of a backlog. Clicks
+       and wheel steps keep their own reports, at the position they happened. */
+    int moving=(buttons&31)==x->mouse_buttons && !wheel;
+    if (moving && x->mouse_moving && x->mhead!=x->mtail) {
+        uint8_t *last=x->mouse_reports[(x->mtail-1)%HV_XHCI_REPORTS];
+        int16_t px,py;
+        memcpy(&px,last+1,2);memcpy(&py,last+3,2);
+        int sx=px+ax, sy=py+ay;
+        if (sx>=-32767 && sx<=32767 && sy>=-32767 && sy<=32767) {
+            px=(int16_t)sx;py=(int16_t)sy;
+            memcpy(last+1,&px,2);memcpy(last+3,&py,2);
+            pthread_mutex_unlock(&x->mu);
+            hv_machine_wake(x->m);
+            return;
+        }
+    }
+    x->mouse_moving=moving;
     unsigned idx=x->mtail%HV_XHCI_REPORTS;
     // Keep the most recent button state even when the guest stalls.
     if (x->mtail-x->mhead==HV_XHCI_REPORTS) idx=(x->mtail-1)%HV_XHCI_REPORTS;

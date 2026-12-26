@@ -231,6 +231,12 @@ static void make_edid(uint8_t edid[128], unsigned hz, uint32_t mode) {
         edid[38 + i * 2] = (uint8_t)(standard_widths[i] / 8 - 31);
         edid[39 + i * 2] = 0x40; /* 4:3 at 60 Hz */
     }
+    /* viogpu3d offers Windows only the standard timings, not the detailed
+       ones. 1920 × 1080, 1600 × 900 and 1280 × 720, then 1376 × 1032, which
+       leaves the checksum as it was without them. The checksum is part of
+       the name Windows saves a monitor's settings under. */
+    static const uint8_t wide[] = {0xd1, 0xc0, 0xa9, 0xc0, 0x81, 0xc0, 0x8d, 0x40};
+    memcpy(edid + 46, wide, sizeof wide);
     /* viogpu3d derives its vsync timer from the first detailed timing.
        Keep the higher resolution alternatives at 60 Hz to avoid overflow
        in the EDID v1.4 16-bit pixel clock. */

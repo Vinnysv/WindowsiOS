@@ -13,7 +13,6 @@ struct WindowsGuestView: View {
     @Environment(\.scenePhase) private var phase
     @StateObject private var dock = LocalDock()
     @AppStorage("windows.dockInput") private var dockInput = true
-    @AppStorage("windows.tabletMouse") private var tabletMouse = false
     @State private var showDockReport = false
     @State private var accessoryKeys = false
     @State private var surfaceTools = false
@@ -29,13 +28,15 @@ struct WindowsGuestView: View {
     @State private var zoomResetRequest = 0
     @State private var displayCommandTask: Task<Void, Never>?
     @State private var displayDriverSetupError: String?
+    @State private var monitorFitError: String?
+    @State private var typesCommand = false // the dock's keys would mix in
 
     private var wants3D: Bool { vm.localVirtualDisplay && experimental3D }
     private var useDock: Bool {
         dockInput &&
         phase == .active && vm.isVMRunning && !vm.systemKeyboardVisible &&
         !showingControllerProfiles && !showingPerformance && !showingSharedFiles &&
-        vm.activeSafariURL == nil && displayCommandTask == nil
+        vm.activeSafariURL == nil && !typesCommand
     }
 
     // Read only host state so the controls work before a guest driver starts
@@ -44,6 +45,10 @@ struct WindowsGuestView: View {
         var renderer = 0
         var frame = false
         var firmware = false
+        var guest = CGSize.zero
+        var monitor = CGSize.zero
+
+        var fitsMonitor: Bool { monitor == .zero || guest == monitor }
 
         var title: String {
             guard renderer > 0 else { return "3D Graphics Unavailable" }
@@ -68,7 +73,11 @@ struct WindowsGuestView: View {
     @MainActor private func refresh3DStatus() {
         let next = Display3DStatus(renderer: WinIOSBridge.shared.wddmStatus,
                                    frame: hv3_has_frame() != 0,
-                                   firmware: hv3_firmware_forced() != 0)
+                                   firmware: hv3_firmware_forced() != 0,
+                                   guest: CGSize(width: Int(WinIOSBridge.shared.framebufferWidth),
+                                                 height: Int(WinIOSBridge.shared.framebufferHeight)),
+                                   monitor: CGSize(width: Int(WinIOSBridge.shared.monitorWidth),
+                                                   height: Int(WinIOSBridge.shared.monitorHeight)))
         if next != display3D { display3D = next }
     }
 
@@ -113,32 +122,20 @@ struct WindowsGuestView: View {
                 .accessibilityLabel("Windows display")
 
                 if externalDisplay && !accessoryKeys && dockInput {
-                    DockPointerSurface(dock:dock) { surfaceTools.toggle() }
-                        .frame(width:width,height:height)
-                        .onAppear { dock.setSurface(true) }
-                        .onDisappear { dock.setSurface(false) }
-                        .overlay {
-                            VStack(spacing:12) {
-                                Image(systemName:"cursorarrow.motionlines").font(.largeTitle)
-                                Text("Windows mouse").font(.title2.bold())
-                                Text(dock.summary).font(.footnote)
-                                Text("Three-finger tap for controls").font(.callout)
-                            }
-                            .foregroundStyle(.secondary)
-                            .allowsHitTesting(false)
-                            .accessibilityHidden(true)
-                        }
-                        .overlay(alignment:.bottomTrailing) {
+                    DockPointerSurface { surfaceTools.toggle() }
+                        .frame(width: width, height: height)
+                        .overlay { dockStatus }
+                        .overlay(alignment: .bottomTrailing) {
                             if surfaceTools {
                                 HStack {
-                                    Button("Keyboard") { accessoryKeys=true }
-                                    Button("Hide") { surfaceTools=false }
+                                    Button("Keyboard") { accessoryKeys = true }
+                                    Button("Hide") { surfaceTools = false }
                                     controlsMenu
                                 }
                                 .padding(16)
-                                .background(.regularMaterial,in:Capsule())
-                                .padding(.bottom,safe.bottom+12)
-                                .padding(.trailing,safe.trailing+12)
+                                .background(.regularMaterial, in: Capsule())
+                                .padding(.bottom, safe.bottom + 12)
+                                .padding(.trailing, safe.trailing + 12)
                             }
                         }
                 } else if externalDisplay {
@@ -151,13 +148,6 @@ struct WindowsGuestView: View {
                                     safe: safe, overlaysDisplay: false)
                     }
                     .frame(width: width, height: height)
-                    .onContinuousHover { event in
-                        switch event {
-                        case .active(let point): dock.hover(point)
-                        case .ended: dock.hover(nil)
-                        @unknown default: dock.hover(nil)
-                        }
-                    }
                 } else if laptop {
                     laptopPanel(
                         height: lowerHeight, keyboardHeight: keyboardHeight, safe: safe, overlaysDisplay: landscape
@@ -231,7 +221,7 @@ struct WindowsGuestView: View {
         .task(id: useDock) { @MainActor in
             let enabled = useDock
             while !Task.isCancelled {
-                dock.update(input: enabled, preferTablet: tabletMouse)
+                dock.update(input: enabled)
                 do { try await Task.sleep(for: .milliseconds(750)) }
                 catch { return }
             }
@@ -273,6 +263,13 @@ struct WindowsGuestView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(displayDriverSetupError ?? "")
+        }
+        .alert("Windows Resolution", isPresented: Binding(
+            get: { monitorFitError != nil }, set: { if !$0 { monitorFitError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(monitorFitError ?? "")
         }
         .alert("Benchmark", isPresented: Binding(
             get: { benchmarkError != nil }, set: { if !$0 { benchmarkError = nil } }
@@ -397,19 +394,17 @@ struct WindowsGuestView: View {
             }
             Menu("Mouse and Keyboard", systemImage: "computermouse") {
                 Toggle("Dock Mouse and Keyboard", isOn: $dockInput)
-                Toggle("Use Tablet for Mouse", isOn: $tabletMouse).disabled(!dockInput)
                 Button("Connection Details") { showDockReport = true }
             }
             if vm.hasExternalDisplay {
                 if dockInput {
-                    Button(accessoryKeys ? "Show Mouse Surface" : "Show Keyboard Panel") {
+                    Button(accessoryKeys ? "Hide Keyboard Panel" : "Show Keyboard Panel") {
                         accessoryKeys.toggle()
                         surfaceTools = false
                     }
                 }
-                Button("Match Monitor Resolution", systemImage: "display") {
-                    WinIOSBridge.shared.requestMonitorMode()
-                }.disabled(!vm.usesExternalDisplay)
+                Button("Match Monitor Resolution", systemImage: "display", action: matchMonitor)
+                    .disabled(!canFitMonitor || display3D.monitor == .zero)
                 Toggle("Use External Display", isOn: Binding(
                     get: { vm.usesExternalDisplay },
                     set: { WinIOSBridge.shared.usesExternalDisplay = $0 }
@@ -441,6 +436,7 @@ struct WindowsGuestView: View {
                             WinIOSBridge.shared.sendKeyCombo(withModifiers: [0xe3, 0xe1], key: 0x4f)
                         }
                         Button("Display Settings") { sendDisplayCommand("ms-settings:display") }
+                        Button("Set 1024 × 768") { setWindowsSize(width: 1024, height: 768) }
                         Button("PC Screen Only · VirtIO") { sendDisplayCommand("DisplaySwitch.exe /internal") }
                         if vm.isDisplayTrial {
                             Button("Second Screen Only") { sendDisplayCommand("DisplaySwitch.exe /external") }
@@ -529,6 +525,65 @@ struct WindowsGuestView: View {
             .background(.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 8))
         }
         .accessibilityLabel(label)
+    }
+
+    private var canFitMonitor: Bool {
+        display3D.frame && !display3D.firmware && vm.usbKeyboardReady && displayCommandTask == nil
+    }
+
+    private var dockStatus: some View {
+        VStack(spacing: 14) {
+            VStack(spacing: 14) {
+                Image(systemName: "display").font(.largeTitle)
+                Text("Windows is on the monitor").font(.title3.weight(.semibold))
+                Text(dock.summary).font(.footnote)
+                Text("Three-finger tap for controls").font(.footnote)
+            }
+            .foregroundStyle(.secondary)
+            .allowsHitTesting(false)
+            if canFitMonitor && !display3D.fitsMonitor {
+                // Not automatic: it types a command, which must not end up in
+                // the sign-in box.
+                Button(action: matchMonitor) {
+                    Text("Set Windows to \(Int(display3D.monitor.width)) × \(Int(display3D.monitor.height))")
+                        .font(.headline)
+                        .padding(.horizontal, 10)
+                        .frame(minHeight: 36)
+                }
+                .buttonStyle(.borderedProminent)
+                Text("At the Windows desktop. Windows remembers it.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private func matchMonitor() {
+        let size = display3D.monitor
+        guard size != .zero else { return }
+        WinIOSBridge.shared.requestMonitorMode() // adds a size Windows doesn't list
+        setWindowsSize(width: Int(size.width), height: Int(size.height))
+    }
+
+    private func setWindowsSize(width: Int, height: Int) {
+        guard displayCommandTask == nil else { return }
+        let fit = LocalMonitorFit(width: width, height: height)
+        guestCommandStatus = "Setting Windows to \(width) × \(height)…"
+        displayCommandTask = Task { @MainActor in
+            defer {
+                fit.cleanup()
+                displayCommandTask = nil
+            }
+            do {
+                try fit.prepare()
+                try await performGuestCommand(fit.command, diagnostic: true)
+                try await fit.finish()
+            } catch is CancellationError {
+                return
+            } catch {
+                monitorFitError = error.localizedDescription
+            }
+        }
     }
 
     private func shortcut(_ key: UInt8) {
@@ -637,6 +692,8 @@ struct WindowsGuestView: View {
 
     private func performGuestCommand(_ command: String, asAdministrator: Bool = false,
                                      diagnostic: Bool = false) async throws {
+        typesCommand = true
+        defer { typesCommand = false }
         vm.systemKeyboardVisible = false
         // Let the session menu dismiss before opening the Windows Run dialog.
         try await Task.sleep(for: .milliseconds(400))

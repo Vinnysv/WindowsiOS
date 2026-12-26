@@ -137,6 +137,8 @@ static NSString *const kDesktopShaderSource =
     _Atomic bool requested;
     _Atomic bool idle;
     _Atomic bool refreshAvailable;
+    _Atomic bool direct; // each flip is presented as it arrives
+    _Atomic bool missed;
 #endif
 #endif
 }
@@ -156,7 +158,8 @@ static NSString *const kDesktopShaderSource =
         fb = display;
         lock = OS_UNFAIR_LOCK_INIT;
 #if TARGET_OS_IPHONE
-        renderQueue = dispatch_queue_create("me.ammaar.windowsios.fbmetal", DISPATCH_QUEUE_SERIAL);
+        renderQueue = dispatch_queue_create("me.ammaar.windowsios.fbmetal",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
         atomic_init(&inFlight, 0);
         atomic_init(&failed, false);
 #if HV_WDDM
@@ -164,6 +167,8 @@ static NSString *const kDesktopShaderSource =
         atomic_init(&requested, false);
         atomic_init(&idle, true);
         atomic_init(&refreshAvailable, false);
+        atomic_init(&direct, false);
+        atomic_init(&missed, false);
 #endif
 #endif
         device = MTLCreateSystemDefaultDevice();
@@ -189,8 +194,9 @@ static NSString *const kDesktopShaderSource =
 - (void)requestTick {
     if (atomic_exchange_explicit(&requested, true, memory_order_acq_rel)) return;
     dispatch_async(renderQueue, ^{
-        [self tick];
+        // Cleared first, so a flip that arrives during this tick gets another.
         atomic_store_explicit(&self->requested, false, memory_order_release);
+        [self tick];
     });
 }
 
@@ -229,8 +235,15 @@ static NSString *const kDesktopShaderSource =
     // Keep the legacy framebuffer and preview at their original ceiling.
     // A successful native flip switches to panel-paced callbacks.
     unsigned hz = layer && lastDesktopFrame && rate >= 60 ? rate : 0;
-    [self syncDisplayLink:hz];
-    if (hz) {
+    // A monitor's layer has two drawables, one on screen and one to draw in.
+    // Waiting for the free one already paces it to that monitor, so Windows'
+    // own flips drive it and the phone's display link stays out of the way.
+    // The timer only catches what no flip announces.
+    BOOL push = hz && layer.maximumDrawableCount == 2;
+    atomic_store(&direct, push);
+    [self syncDisplayLink:push ? 0 : hz];
+    if (push) rate = 30;
+    else if (hz) {
         if (timer && timerRate) dispatch_source_set_timer(timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
         timerRate = 0;
         return;
@@ -408,7 +421,14 @@ static NSString *const kDesktopShaderSource =
 - (void)tick {
     @autoreleasepool {
         unsigned busy = atomic_load_explicit(&inFlight, memory_order_acquire);
-        if (busy == 3) return;
+        if (busy == 3) {
+#if HV_WDDM
+            // The next completed frame retries, unless one just finished.
+            atomic_store(&missed, true);
+            busy = atomic_load(&inFlight);
+#endif
+            if (busy == 3) return;
+        }
         unsigned slot = busy & 1u;
         unsigned mask = 1u << slot;
         if (atomic_exchange_explicit(&failed, false, memory_order_acquire)) {
@@ -581,7 +601,10 @@ static NSString *const kDesktopShaderSource =
 #endif
             if (completed.status != MTLCommandBufferStatusCompleted)
                 atomic_store_explicit(&self->failed, true, memory_order_release);
-            atomic_fetch_and_explicit(&self->inFlight, ~mask, memory_order_release);
+            atomic_fetch_and(&self->inFlight, ~mask);
+#if HV_WDDM
+            if (atomic_exchange(&self->missed, false) && atomic_load(&self->direct)) [self requestTick];
+#endif
         }];
 #if HV_WDDM
         BOOL newFlip = native && frame.flip != lastFlip;
@@ -760,7 +783,8 @@ void hv_fb_metal_set_frame_limit(HvFbDisplay *fb, unsigned frame_limit) {
 void hv_fb_metal_wake(HvFbDisplay *fb) {
 #if TARGET_OS_IPHONE && HV_WDDM
     HvFbMetalPresenter *p = presenter(fb, NO);
-    if (p && (atomic_load_explicit(&p->idle, memory_order_acquire) ||
+    if (p && (atomic_load_explicit(&p->direct, memory_order_acquire) ||
+             atomic_load_explicit(&p->idle, memory_order_acquire) ||
              (atomic_load_explicit(&p->linkRate,memory_order_relaxed) &&
               atomic_load_explicit(&p->refreshAvailable,memory_order_acquire))))
         [p requestTick];

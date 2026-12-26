@@ -142,6 +142,12 @@ static void check_mode(unsigned target,unsigned width,unsigned height) {
     unsigned total=(w+d[3]+((d[4]&15)<<8))*(h+d[6]+((d[7]&15)<<8));
     CHECK(w==width && h==height && total>0);
     CHECK(((d[0]+256*d[1])*10000u+total/2)/total==target);
+    /* What viogpu3d lists, and the bytes behind the saved monitor's name.
+       The driver replaces 54 to 125 and clears the image size at 21. */
+    CHECK(!memcmp(e+46,"\xd1\xc0\xa9\xc0\x81\xc0\x8d\x40",8));
+    sum=0;
+    for(int i=0;i<54;i++) if(i!=21 && i!=22) sum+=e[i];
+    CHECK((sum&255)==63);
 }
 static void check_edid(unsigned target) { check_mode(target,1280,960); }
 static void swap_screen(unsigned w,unsigned h,unsigned hz) {

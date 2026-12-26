@@ -26,6 +26,9 @@ typedef void (^WinIOSStateCallback)(void);
 @property (nonatomic, readonly) NSInteger wddmStatus;
 @property (nonatomic, readonly) uint32_t framebufferWidth;
 @property (nonatomic, readonly) uint32_t framebufferHeight;
+/* The connected monitor's size, or 0 while Windows is shown on the phone. */
+@property (nonatomic, readonly) uint32_t monitorWidth;
+@property (nonatomic, readonly) uint32_t monitorHeight;
 @property (nonatomic, readonly) uint64_t presentedFrames;
 @property (nonatomic, readonly) uint64_t availableMemoryMB;
 @property (nonatomic, readonly) uint64_t appMemoryFootprintBytes;

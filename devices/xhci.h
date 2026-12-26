@@ -77,6 +77,7 @@ typedef struct HvXhci {
     uint8_t tab_state[6];
     uint8_t mouse_reports[HV_XHCI_REPORTS][6], mouse_buttons;
     _Atomic uint32_t mhead, mtail;
+    int mouse_moving; /* the newest queued report is motion alone */
     uint64_t key_time[HV_XHCI_REPORTS], mouse_time[HV_XHCI_REPORTS];
     uint64_t hid_samples, hid_delay_us, hid_over_8ms, mouse_delivered;
     uint8_t gamepad_reports[HV_XHCI_REPORTS][HV_GAMEPAD_REPORT_SIZE];
