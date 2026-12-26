@@ -42,6 +42,8 @@ uint64_t hv_winvm_display_frames(void);
 /* Host renderer readiness, independent of whether a Windows driver has
    loaded: 0 off, -1 unavailable, 1 Neptune, 3 Neptune and Venus. */
 int hv_winvm_wddm_stats(uint64_t *commands, uint64_t *submits, uint64_t *errors);
+uint32_t hv_winvm_wddm_error(void);
+uint64_t hv_winvm_touch_reports(void);
 int hv_winvm_save_png(const char *path);
 
 /* Input hooks (any thread) */

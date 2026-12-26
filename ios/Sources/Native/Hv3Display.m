@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
 #include "gpu3d_display.h"
 #include "gpu3d.h"
 #include "gpu_preview.h"
@@ -50,6 +51,8 @@ static Hv3Surface *visible;
 static id<MTLTexture> pointer;
 static uint32_t ptrX, ptrY, hotX, hotY;
 static uint64_t generation;
+static uint64_t flip;
+static double published;
 static _Atomic int forced;
 static _Atomic int hasFrame;
 
@@ -80,7 +83,8 @@ id<MTLTexture> hv3_frame(Hv3Frame *frame,id<MTLTexture> __autoreleasing *cursor,
     id<MTLTexture> image = s ? s->texture : nil;
     if (image) {
         Hv3Rect r = s->layout.rect;
-        *frame = (Hv3Frame){generation,r.x,r.y,r.w,r.h,(int64_t)ptrX-hotX,(int64_t)ptrY-hotY};
+        *frame = (Hv3Frame){generation,r.x,r.y,r.w,r.h,(int64_t)ptrX-hotX,(int64_t)ptrY-hotY,
+                            flip,published};
         *cursor = pointer;
         *owner = s;
     }
@@ -93,6 +97,10 @@ static void publish(Hv3Surface *s) {
     os_unfair_lock_lock(&frameLock);
     old = visible;
     visible = s;
+    if (s) {
+        published = CACurrentMediaTime();
+        if (++flip == 0) ++flip;
+    }
     if (++generation == 0) ++generation;
     atomic_store_explicit(&hasFrame, s!=nil, memory_order_release);
     os_unfair_lock_unlock(&frameLock);
@@ -262,6 +270,7 @@ H3_CMD(hv3_display_cmd) {
         if (!valid_rect(p.rect,s->layout.width,s->layout.height)) return H3_PARAM;
         if (!s->texture) return snapshot(g,hv3_resource(g,id),s);
         publish(s);
+        hv_fb_metal_wake(g->display);
         return H3_OK;
     }
 }
@@ -278,6 +287,7 @@ void hv3_cursor(Hv3 *g,const uint8_t *cmd,uint32_t size) {
             os_unfair_lock_lock(&frameLock);
             ptrX=x;ptrY=y;++generation;
             os_unfair_lock_unlock(&frameLock);
+            if (hv3_has_frame()) hv_fb_metal_wake(g->display);
             return;
         }
         if (words[0]!=0x0300) return;
@@ -302,5 +312,6 @@ void hv3_cursor(Hv3 *g,const uint8_t *cmd,uint32_t size) {
         os_unfair_lock_lock(&frameLock);
         pointer=cursor;ptrX=x;ptrY=y;hotX=hx;hotY=hy;++generation;
         os_unfair_lock_unlock(&frameLock);
+        if (hv3_has_frame()) hv_fb_metal_wake(g->display);
     }
 }

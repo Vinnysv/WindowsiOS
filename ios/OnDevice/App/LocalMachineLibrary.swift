@@ -94,7 +94,7 @@ enum LocalMachineLibrary {
         }.sorted { $0.date > $1.date }
     }
 
-    private static func copyImage(from source: URL, to destination: URL) throws {
+    private static func copyImage(from source: URL, to destination: URL, cloneOnly: Bool = false) throws {
         let files = imageFiles(in: source)
         let names = Set(files.map(\.lastPathComponent))
         guard names.contains("code.fd"), names.contains("vars.fd"),
@@ -104,19 +104,20 @@ enum LocalMachineLibrary {
         for file in files {
             let target = destination.appendingPathComponent(file.lastPathComponent)
             if clonefile(file.path, target.path, 0) != 0 {
+                if cloneOnly { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
                 try FileManager.default.copyItem(at: file, to: target)
             }
         }
     }
 
-    static func backup(_ id: String) throws {
+    static func backup(_ id: String, cloneOnly: Bool = false) throws {
         let point = MachineRestorePoint(id: UUID(), date: .now)
         let parent = backupFolder(id)
         let staging = parent.appendingPathComponent(".\(point.id.uuidString)", isDirectory: true)
         let files = FileManager.default
         try files.createDirectory(at: staging, withIntermediateDirectories: true)
         defer { try? files.removeItem(at: staging) }
-        try copyImage(from: diskFolder(id), to: staging)
+        try copyImage(from: diskFolder(id), to: staging, cloneOnly: cloneOnly)
         try JSONEncoder().encode(point).write(to: staging.appendingPathComponent("point.json"), options: .atomic)
         try files.moveItem(at: staging, to: parent.appendingPathComponent(point.id.uuidString))
     }

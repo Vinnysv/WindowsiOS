@@ -87,8 +87,12 @@ static NSString *const kDesktopShaderSource =
     uint32_t lastSequence;
 #if HV_WDDM
     id<MTLRenderPipelineState> screen3D, pointer3D;
-    uint64_t lastDesktopFrame;
+    uint64_t lastDesktopFrame, lastFlip;
     BOOL wasFirmware;
+    CADisplayLink *displayLink; // main thread only
+    _Atomic unsigned linkRate;
+    _Atomic bool requested;
+    _Atomic bool idle;
 #endif
 #endif
 }
@@ -96,6 +100,9 @@ static NSString *const kDesktopShaderSource =
 - (void)setTargetLayer:(CAMetalLayer *)newLayer frameLimit:(unsigned)limit;
 - (void)setFrameLimit:(unsigned)limit;
 - (void)tick;
+#if TARGET_OS_IPHONE && HV_WDDM
+- (void)requestTick;
+#endif
 @end
 
 @implementation HvFbMetalPresenter
@@ -108,6 +115,11 @@ static NSString *const kDesktopShaderSource =
         renderQueue = dispatch_queue_create("me.ammaar.windowsios.fbmetal", DISPATCH_QUEUE_SERIAL);
         atomic_init(&inFlight, 0);
         atomic_init(&failed, false);
+#if HV_WDDM
+        atomic_init(&linkRate, 0);
+        atomic_init(&requested, false);
+        atomic_init(&idle, true);
+#endif
 #endif
         device = MTLCreateSystemDefaultDevice();
         if (device) {
@@ -126,8 +138,56 @@ static NSString *const kDesktopShaderSource =
     return self;
 }
 
+#if TARGET_OS_IPHONE && HV_WDDM
+// Many flips may arrive while nextDrawable is blocked. Keep a single
+// outstanding refresh request and fetch the current surface on the worker.
+- (void)requestTick {
+    if (atomic_exchange_explicit(&requested, true, memory_order_acq_rel)) return;
+    dispatch_async(renderQueue, ^{
+        [self tick];
+        atomic_store_explicit(&self->requested, false, memory_order_release);
+    });
+}
+
+- (void)screenRefresh:(CADisplayLink *)sender {
+    if (sender == displayLink && atomic_load_explicit(&linkRate, memory_order_acquire))
+        [self requestTick];
+}
+
+// The presenter lock serializes rate requests. Only UIKit's main run loop
+// owns the display link. A delayed block always uses the most recent rate.
+- (void)syncDisplayLink:(unsigned)rate {
+    if (atomic_exchange_explicit(&linkRate, rate, memory_order_acq_rel) == rate) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        unsigned hz = atomic_load_explicit(&self->linkRate, memory_order_acquire);
+        if (!hz) {
+            [self->displayLink invalidate];
+            self->displayLink = nil;
+            return;
+        }
+        if (!self->displayLink) {
+            self->displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(screenRefresh:)];
+            [self->displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+        }
+        self->displayLink.preferredFrameRateRange = CAFrameRateRangeMake(hz>60 ? 80 : 30, hz, hz);
+    });
+}
+#endif
+
 - (void)updateTimerRate:(unsigned)rate {
     // The caller holds the presenter lock.
+#if TARGET_OS_IPHONE && HV_WDDM
+    // Keep the legacy framebuffer and preview at their original ceiling.
+    // A successful native flip switches to panel-paced callbacks.
+    unsigned hz = layer && lastDesktopFrame && rate >= 60 ? rate : 0;
+    [self syncDisplayLink:hz];
+    if (hz) {
+        if (timer && timerRate) dispatch_source_set_timer(timer, DISPATCH_TIME_FOREVER, DISPATCH_TIME_FOREVER, 0);
+        timerRate = 0;
+        return;
+    }
+    rate = MIN(rate,60u);
+#endif
     if (!timer || rate == timerRate) return;
     timerRate = rate;
     uint64_t interval = NSEC_PER_SEC / rate;
@@ -138,6 +198,9 @@ static NSString *const kDesktopShaderSource =
 #if TARGET_OS_IPHONE
     unsigned idleRate = MIN(frameLimit, frameLimit > 30 ? 30 : 15);
     if (timerRate != idleRate && CACurrentMediaTime() - lastFrameTime >= 1.0) {
+#if HV_WDDM
+        atomic_store_explicit(&idle, true, memory_order_release);
+#endif
         [self updateTimerRate:idleRate];
     }
 #endif
@@ -156,6 +219,10 @@ static NSString *const kDesktopShaderSource =
     frameLimit = limit;
 #if TARGET_OS_IPHONE
     ++targetID;
+#if HV_WDDM
+    atomic_store_explicit(&idle, true, memory_order_release);
+    if (!newLayer) [self syncDisplayLink:0];
+#endif
 #else
     lastHash = 0;
     lastDrawableSize = CGSizeZero;
@@ -390,6 +457,14 @@ static NSString *const kDesktopShaderSource =
         // a layer. Hold neither framebuffer nor presenter lock while waiting.
         id<CAMetalDrawable> drawable = [curLayer nextDrawable];
         if (!drawable) return;
+#if HV_WDDM
+        // A stalled drawable must not force a stale frame out. Acquire the
+        // latest texture and its lifetime token together after the wait.
+        if (native) {
+            source=hv3_frame(&frame,&cursor,&owner);
+            if (!source || source.device!=device) return;
+        }
+#endif
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         if (!cb) return;
         uint64_t bytes = 0;
@@ -451,8 +526,16 @@ static NSString *const kDesktopShaderSource =
                 atomic_store_explicit(&self->failed, true, memory_order_release);
             atomic_fetch_and_explicit(&self->inFlight, ~mask, memory_order_release);
         }];
+#if HV_WDDM
+        BOOL newFlip = native && frame.flip != lastFlip;
+        uint64_t skipped = newFlip && lastFlip && frame.flip > lastFlip ? frame.flip - lastFlip - 1 : 0;
+        double published = frame.published;
+#endif
         [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
             glink_stats_presented(presented.presentedTime, preview);
+#if HV_WDDM
+            if (newFlip) glink_stats_scanout(published, presented.presentedTime, skipped);
+#endif
         }];
         [cb presentDrawable:drawable];
         [cb commit];
@@ -465,6 +548,8 @@ static NSString *const kDesktopShaderSource =
         }
 #if HV_WDDM
         lastDesktopFrame=native ? frame.generation : 0;
+        lastFlip=native ? frame.flip : 0;
+        atomic_store_explicit(&idle, false, memory_order_release);
         wasFirmware=firmware;
 #endif
         wasPreview = preview;
@@ -613,6 +698,16 @@ void hv_fb_metal_set_layer(HvFbDisplay *fb, void *ca_metal_layer, unsigned frame
 
 void hv_fb_metal_set_frame_limit(HvFbDisplay *fb, unsigned frame_limit) {
     [presenter(fb, NO) setFrameLimit:frame_limit];
+}
+
+void hv_fb_metal_wake(HvFbDisplay *fb) {
+#if TARGET_OS_IPHONE && HV_WDDM
+    HvFbMetalPresenter *p = presenter(fb, NO);
+    if (p && atomic_load_explicit(&p->idle, memory_order_acquire))
+        [p requestTick];
+#else
+    (void)fb;
+#endif
 }
 
 uint64_t hv_fb_metal_frames(HvFbDisplay *fb) {

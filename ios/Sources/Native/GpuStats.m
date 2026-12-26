@@ -44,6 +44,27 @@ void glink_stats_presented(double presented_time, int preview) {
     pthread_mutex_unlock(&stats_lock);
 }
 
+// Only new WDDM textures count here. Exclude cursor moves, redraws and
+// previews. This interval starts at the device flush, after guest rendering.
+void glink_stats_scanout(double published, double presented, uint64_t skipped) {
+    pthread_mutex_lock(&stats_lock);
+    totals.direct_coalesced += skipped;
+    if (!isfinite(presented) || presented <= 0) {
+        ++totals.direct_dropped;
+    } else {
+        ++totals.direct_presented;
+        double delta = presented - published;
+        if (isfinite(delta) && published > 0 && delta >= 0 && delta < 3600) {
+            ++totals.direct_samples;
+            totals.direct_latency_us += (uint64_t)(delta * 1e6 + 0.5);
+            totals.direct_late_8 += delta > 1.0/120.0;
+            totals.direct_late_16 += delta > 1.0/60.0;
+            totals.direct_late_33 += delta > 1.0/30.0;
+        }
+    }
+    pthread_mutex_unlock(&stats_lock);
+}
+
 GLDisplayStats glink_stats_snapshot(void) {
     pthread_mutex_lock(&stats_lock);
     GLDisplayStats value = totals;

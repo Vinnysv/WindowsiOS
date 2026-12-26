@@ -80,6 +80,7 @@ typedef struct HvXhci {
     _Atomic int gamepad_pending;
 
     uint64_t delivered;
+    uint64_t tablet_delivered;
 } HvXhci;
 
 HvXhci *hv_xhci_create(HvMachine *m, HvPcie *bus);

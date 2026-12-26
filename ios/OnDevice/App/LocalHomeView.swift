@@ -8,6 +8,7 @@ struct LocalHomeView: View {
     @AppStorage(LocalPerformanceProfile.key) private var performanceProfile = LocalPerformanceProfile.balanced.rawValue
     @AppStorage("windows.vm.largeTranslationCache") private var largerTranslationCache = false
     @AppStorage("windows.experimental3D") private var experimental3D = false
+    @AppStorage("windows.highRefresh3D") private var highRefresh3D = false
     @AppStorage("windows.session.showsStats") private var showSessionStats = false
     @State private var showingControllerProfiles = false
     @State private var showingPerformance = false
@@ -189,6 +190,18 @@ struct LocalHomeView: View {
                     }
                     .disabled(!vm.canManageLocalMachines)
                     .accessibilityIdentifier("local.experimental3D")
+                    if experimental3D {
+                        Toggle(isOn: $highRefresh3D) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("High Refresh Rate")
+                                Text("Request up to 120 Hz on supported screens with a Faster profile. Start with the phone cool and Low Power Mode off. Higher refresh can increase heat.")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        .disabled(!vm.canManageLocalMachines)
+                        .accessibilityIdentifier("local.highRefresh3D")
+                    }
                 }
                 Toggle(isOn: $largerTranslationCache) {
                     VStack(alignment: .leading, spacing: 3) {

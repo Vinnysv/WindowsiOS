@@ -60,6 +60,16 @@ static void publish_gpu(HvVirtio *v) {
 }
 #endif
 
+uint32_t hv_winvm_wddm_error(void) {
+    uint32_t err = 0;
+#if HV_WDDM
+    os_unfair_lock_lock(&gpu_stats_lock);
+    err = hv_virtio_gpu_last_error(stats_gpu);
+    os_unfair_lock_unlock(&gpu_stats_lock);
+#endif
+    return err;
+}
+
 int hv_winvm_wddm_stats(uint64_t *commands, uint64_t *submits, uint64_t *errors) {
     int status = 0;
     uint64_t count = 0, sent = 0, failed = 0;
@@ -164,7 +174,7 @@ void hv_winvm_set_display_layer(void *layer) {
 }
 
 void hv_winvm_set_display_frame_limit(unsigned fps) {
-    if (fps == 0 || fps > 60) return;
+    if (fps == 0 || fps > 120) return;
     os_unfair_lock_lock(&display_lock);
     if (display_frame_limit != fps) {
         display_frame_limit = fps;
@@ -524,6 +534,15 @@ void hv_winvm_send_ctrl_alt_del(void) {
 
 void hv_winvm_gamepad(const HvGamepadState *state) {
     if (board.usb) hv_xhci_gamepad(board.usb, state);
+}
+
+uint64_t hv_winvm_touch_reports(void) {
+    HvXhci *x = board.usb;
+    if (!x) return 0;
+    pthread_mutex_lock(&x->mu);
+    uint64_t count = x->tablet_delivered;
+    pthread_mutex_unlock(&x->mu);
+    return count;
 }
 
 void hv_winvm_usb_stats(int *kbd_ready, int *tab_ready, uint64_t *delivered) {

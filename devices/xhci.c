@@ -543,6 +543,7 @@ static void run_ep_in(HvXhci *x) {
             if (!deliver_hid_in(x, slot, rep, 6)) break;
             x->thead++;
             x->delivered++;
+            x->tablet_delivered++;
             if (xlog() && x->delivered <= 24)
                 fprintf(stderr, "xhci: delivered tab report #%llu (btn=%02x)\n", (unsigned long long)x->delivered, rep[0]);
         }

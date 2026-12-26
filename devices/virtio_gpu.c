@@ -78,6 +78,7 @@ typedef struct HvGpu {
     /* The diagnostics thread never follows a renderer pointer during shutdown. */
     int status;
     uint64_t commands, submits, errors;
+    uint32_t last_error;
 } HvGpu;
 
 _Static_assert(sizeof(GpuHeader) == 24, "VirtIO GPU control header");
@@ -94,9 +95,15 @@ void hv_virtio_gpu_stats(HvVirtio *v, uint64_t *commands, uint64_t *submits, uin
     if (errors) *errors = gpu ? __atomic_load_n(&gpu->errors, __ATOMIC_RELAXED) : 0;
 }
 
+uint32_t hv_virtio_gpu_last_error(HvVirtio *v) {
+    HvGpu *gpu = v ? v->dev : NULL;
+    return gpu ? __atomic_load_n(&gpu->last_error, __ATOMIC_RELAXED) : 0;
+}
+
 #if HV_WDDM
 static void publish_stats(HvGpu *gpu) {
     const Hv3 *g = gpu->renderer;
+    __atomic_store_n(&gpu->last_error, g->last_error, __ATOMIC_RELAXED);
     __atomic_store_n(&gpu->commands, __atomic_load_n(&g->commands, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
     __atomic_store_n(&gpu->submits, __atomic_load_n(&g->submits, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
     __atomic_store_n(&gpu->errors, __atomic_load_n(&g->errors, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
@@ -135,10 +142,10 @@ void hv_virtio_gpu_stop(HvVirtio *v) {
 #endif
 }
 
-static void detailed_timing(uint8_t *d, uint32_t w, uint32_t h) {
-    /* Synthetic 60 Hz timing with reduced blanking for the virtual connector. */
+static void detailed_timing(uint8_t *d, uint32_t w, uint32_t h, unsigned hz) {
+    /* Synthetic timing with reduced blanking for the virtual connector. */
     const uint32_t hb = 160, vb = 48;
-    uint32_t clock = ((w + hb) * (h + vb) * 60 + 5000) / 10000;
+    uint32_t clock = ((w + hb) * (h + vb) * hz + 5000) / 10000;
     d[0] = (uint8_t)clock;
     d[1] = (uint8_t)(clock >> 8);
     d[2] = (uint8_t)w;
@@ -155,7 +162,8 @@ static void detailed_timing(uint8_t *d, uint32_t w, uint32_t h) {
     d[17] = 0x1a;
 }
 
-static void make_edid(uint8_t edid[128]) {
+static void make_edid(uint8_t edid[128], unsigned hz) {
+    memset(edid, 0, 128);
     const uint8_t magic[] = {0, 255, 255, 255, 255, 255, 255, 0};
     memcpy(edid, magic, sizeof magic);
     edid[8] = 0x5d; /* Vendor code WIN */
@@ -178,10 +186,13 @@ static void make_edid(uint8_t edid[128]) {
         edid[38 + i * 2] = (uint8_t)(standard_widths[i] / 8 - 31);
         edid[39 + i * 2] = 0x40; /* 4:3 at 60 Hz */
     }
-    detailed_timing(edid + 54, GPU_DEFAULT_WIDTH, GPU_DEFAULT_HEIGHT);
-    detailed_timing(edid + 72, 2048, 1536);
-    detailed_timing(edid + 90, 2732, 2048);
-    detailed_timing(edid + 108, HV_DISPLAY_MAX_WIDTH, HV_DISPLAY_MAX_HEIGHT);
+    /* viogpu3d derives its vsync timer from the first detailed timing.
+       Keep the higher resolution alternatives at 60 Hz to avoid overflow
+       in the EDID v1.4 16-bit pixel clock. */
+    detailed_timing(edid + 54, GPU_DEFAULT_WIDTH, GPU_DEFAULT_HEIGHT, hz);
+    detailed_timing(edid + 72, 2048, 1536, 60);
+    detailed_timing(edid + 90, 2732, 2048, 60);
+    detailed_timing(edid + 108, HV_DISPLAY_MAX_WIDTH, HV_DISPLAY_MAX_HEIGHT, 60);
     uint8_t sum = 0;
     for (size_t i = 0; i < 127; i++) sum += edid[i];
     edid[127] = (uint8_t)-sum;
@@ -535,7 +546,7 @@ HvVirtio *hv_virtio_gpu_create(HvMachine *m, HvPcie *bus, HvFbDisplay *display) 
     virtio->config_len = 16;
     virtio->config[8] = 1; /* num_scanouts */
     gpu->display = display;
-    make_edid(gpu->edid);
+    make_edid(gpu->edid, 60);
 #if HV_WDDM
     const char *enable = getenv("HV_WINDOWS_3D");
     if (enable && !strcmp(enable, "1")) {
@@ -564,6 +575,8 @@ HvVirtio *hv_virtio_gpu_create(HvMachine *m, HvPcie *bus, HvFbDisplay *display) 
         hv3_add_shm(virtio);
         memcpy(virtio->config + 12, &count, sizeof count);
         virtio->features |= GPU_FEATURE_3D;
+        const char *refresh = getenv("HV_WINDOWS_3D_HZ");
+        if (refresh && !strcmp(refresh, "120")) make_edid(gpu->edid, 120);
         __atomic_store_n(&gpu->status, status, __ATOMIC_RELEASE);
     }
 #endif

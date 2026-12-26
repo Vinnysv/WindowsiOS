@@ -19,6 +19,8 @@ typedef struct Hv3Frame {
     uint64_t generation;
     uint32_t x, y, width, height;
     int64_t cursor_x, cursor_y;
+    uint64_t flip;
+    double published;
 } Hv3Frame;
 id<MTLTexture> hv3_frame(Hv3Frame *frame, id<MTLTexture> __autoreleasing *cursor,
                          id __autoreleasing *owner);

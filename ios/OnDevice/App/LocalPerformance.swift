@@ -17,9 +17,9 @@ enum LocalPerformanceProfile: String, CaseIterable, Identifiable {
         switch self {
         case .cooler: "2 virtual CPUs, up to 30 frames per second"
         case .balanced: "4 virtual CPUs, up to 45 frames per second"
-        case .faster: "4 virtual CPUs, up to 60 frames per second"
-        case .faster5: "Experimental. 5 virtual CPUs, up to 60 frames per second"
-        case .faster6: "Experimental. 6 virtual CPUs, up to 60 frames per second"
+        case .faster: "4 virtual CPUs, 60 Hz or up to 120 Hz with High Refresh Rate"
+        case .faster5: "Experimental. 5 virtual CPUs, 60 Hz or up to 120 Hz with High Refresh Rate"
+        case .faster6: "Experimental. 6 virtual CPUs, 60 Hz or up to 120 Hz with High Refresh Rate"
         }
     }
 

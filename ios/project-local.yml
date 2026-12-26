@@ -18,6 +18,7 @@ targets:
     info:
       path: OnDevice/App/Info.plist
       properties:
+        CADisableMinimumFrameDurationOnPhone: true
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
           UISceneConfigurations:

@@ -47,6 +47,7 @@ typedef struct Hv3 {
     void *fences,*scanout,*runtime,*aperture;
     uint32_t scanout_id;
     uint64_t commands,submits,errors;
+    uint32_t last_error;
 } Hv3;
 #ifdef __cplusplus
 extern "C" {

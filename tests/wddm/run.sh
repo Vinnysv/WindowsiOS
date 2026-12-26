@@ -11,7 +11,8 @@ if [[ ${SANITIZE:-0} == 1 ]]; then cc+=(-fsanitize=address,undefined -fno-saniti
 "${cc[@]}" tests/wddm/fences.c devices/virtio.c devices/gpu3d_fences.c -o "$b/fences"
 "${cc[@]}" tests/wddm/resources.c devices/gpu3d_{resources,blobs,transfer}.c -o "$b/resources"
 "${cc[@]}" tests/wddm/device.c devices/gpu3d_*.c devices/{virtio_gpu,virtio,pcie,fb_display}.c -o "$b/device"
-for suite in protocol pci aperture resources fences device; do
+"${cc[@]}" -x c tests/wddm/presentation.c ios/Sources/Native/GpuStats.m -o "$b/presentation"
+for suite in protocol pci aperture resources fences device presentation; do
     echo "== $suite"
     timeout 30 "$b/$suite"
 done

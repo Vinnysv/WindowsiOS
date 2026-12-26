@@ -130,11 +130,16 @@ done:
     memcpy(out, &reply, sizeof reply);
     uint32_t written = hv_virtq_write(g->v, elem, 0, out, sizeof reply + len);
     if (out != small_reply) free(out);
-    if (reply.op >= H3_ERR || written != sizeof reply + len)
+    if (reply.op >= H3_ERR || written != sizeof reply + len) {
+        // Diagnostic metadata only. Never export payloads, IDs or pointers.
+        g->last_error = ((request.op & 0xffffu) << 16) |
+                        (written == sizeof reply + len ? reply.op : 0xfffeu);
         __atomic_fetch_add(&g->errors, 1, __ATOMIC_RELAXED);
+    }
     return (int)written;
 
 malformed:
+    g->last_error = 0xffffu;
     __atomic_fetch_add(&g->errors, 1, __ATOMIC_RELAXED);
     return 0;
 }

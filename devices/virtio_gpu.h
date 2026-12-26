@@ -15,5 +15,6 @@ void hv_virtio_gpu_stop(HvVirtio *v);
    host backend, not whether a Windows driver has submitted work. */
 int hv_virtio_gpu_status(HvVirtio *v);
 void hv_virtio_gpu_stats(HvVirtio *v, uint64_t *commands, uint64_t *submits, uint64_t *errors);
+uint32_t hv_virtio_gpu_last_error(HvVirtio *v);
 
 #endif

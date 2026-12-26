@@ -23,6 +23,7 @@
 #include <sys/stat.h>
 
 static WinIOSBridge *s_shared_bridge = nil;
+static _Atomic int high_refresh_3d;
 
 @interface WinIOSBridge () {
     BOOL _vmRunning;
@@ -84,7 +85,10 @@ static unsigned display_frame_limit(NSProcessInfoThermalState state, BOOL lowPow
     BOOL faster = [profile isEqualToString:@"faster"] || [profile isEqualToString:@"faster5"] ||
                   [profile isEqualToString:@"faster6"];
     switch (state) {
-        case NSProcessInfoThermalStateNominal: return lowPowerMode || cooler ? 30 : faster ? 60 : 45;
+        case NSProcessInfoThermalStateNominal:
+            if (lowPowerMode || cooler) return 30;
+            if (!faster) return 45;
+            return atomic_load_explicit(&high_refresh_3d, memory_order_relaxed) ? 120 : 60;
         case NSProcessInfoThermalStateFair: return lowPowerMode || cooler ? 30 : faster ? 45 : 35;
         case NSProcessInfoThermalStateSerious: return 30;
         case NSProcessInfoThermalStateCritical: return 15;
@@ -557,7 +561,17 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     /* Apply the opt-in only at boot. Reset the environment explicitly so
        a prior VM's selected adapter cannot leak into another session. */
     _wddmRequested = virtualDisplay && [NSUserDefaults.standardUserDefaults boolForKey:@"windows.experimental3D"];
-    if (setenv("HV_WINDOWS_3D", _wddmRequested ? "1" : "0", 1) != 0) {
+    /* The guest reads the monitor timing at boot. A thermal or power
+       change later can still lower the iOS presentation rate immediately. */
+    atomic_store(&high_refresh_3d, 0);
+    NSProcessInfo *power = NSProcessInfo.processInfo;
+    BOOL fastDisplay = _wddmRequested &&
+        [NSUserDefaults.standardUserDefaults boolForKey:@"windows.highRefresh3D"] &&
+        display_frame_limit(power.thermalState, power.lowPowerModeEnabled) == 60 &&
+        UIScreen.mainScreen.maximumFramesPerSecond >= 120 &&
+        !(self.usesExternalDisplay && _externalLayer);
+    if (setenv("HV_WINDOWS_3D", _wddmRequested ? "1" : "0", 1) != 0 ||
+        setenv("HV_WINDOWS_3D_HZ", fastDisplay ? "120" : "60", 1) != 0) {
         _vmStatus = @"Unable to configure the virtual display. Restart Windows iOS.";
         dispatch_async(_diagQueue, ^{ [self writeDiagnosticsSnapshot]; });
         [self notifyChanged];
@@ -596,6 +610,14 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         return;
     }
 
+    if (fastDisplay && hv_winvm_wddm_stats(NULL,NULL,NULL) > 0) {
+        atomic_store(&high_refresh_3d, 1);
+        [self onPowerStateChanged:nil];
+    }
+    if (_wddmRequested) {
+        NSString *current = [NSUserDefaults.standardUserDefaults stringForKey:@"windows.vm.machineID"] ?: @"Win11";
+        [NSUserDefaults.standardUserDefaults setObject:current forKey:@"windows.interrupted3D"];
+    }
     CAMetalLayer *layer = [self activeDisplayLayer];
     if (layer && !_displaySuspended) {
         hv_winvm_set_display_layer((__bridge void *)layer);
@@ -780,11 +802,21 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"gpu_present_intervals: %llu\n"
         @"gpu_interval_us: %llu\n"
         @"gpu_missing_present_time: %llu\n"
+        @"gpu_direct_presented: %llu\n"
+        @"gpu_direct_dropped: %llu\n"
+        @"gpu_direct_coalesced: %llu\n"
+        @"gpu_direct_late_8: %llu\n"
+        @"gpu_direct_late_16: %llu\n"
+        @"gpu_direct_late_33: %llu\n"
+        @"gpu_direct_latency_us: %llu\n"
+        @"gpu_direct_samples: %llu\n"
         @"wddm_status: %d\n"
         @"wddm_phase: %d\n"
         @"wddm_commands: %llu\n"
         @"wddm_submits: %llu\n"
         @"wddm_errors: %llu\n"
+        @"wddm_last_error: %u\n"
+        @"usb_touch_reports: %llu\n"
         @"usb_kbd_ready: %d\n"
         @"usb_tab_ready: %d\n"
         @"usb_delivered: %llu\n"
@@ -843,11 +875,21 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         displayStats.present_intervals,
         displayStats.interval_us,
         displayStats.missing_present_time,
+        displayStats.direct_presented,
+        displayStats.direct_dropped,
+        displayStats.direct_coalesced,
+        displayStats.direct_late_8,
+        displayStats.direct_late_16,
+        displayStats.direct_late_33,
+        displayStats.direct_latency_us,
+        displayStats.direct_samples,
         wddmStatus,
         _wddmRequested ? hv3_runtime_status() : 0,
         wddmCommands,
         wddmSubmits,
         wddmErrors,
+        running ? hv_winvm_wddm_error() : 0,
+        running ? hv_winvm_touch_reports() : 0,
         kbdReady,
         tabReady,
         usbDelivered,
@@ -860,6 +902,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 }
 
 - (void)handleVMExitWithReason:(NSString *)reason {
+    atomic_store(&high_refresh_3d, 0);
+    if (_wddmRequested) [NSUserDefaults.standardUserDefaults removeObjectForKey:@"windows.interrupted3D"];
     _vmRunning = NO;
     hv_winvm_set_display_layer(NULL);
     [self stopDiagTimer];

@@ -332,6 +332,15 @@ struct WindowsGuestView: View {
             Button("Shared Files", systemImage: "arrow.left.arrow.right") { showingSharedFiles = true }
             Button("Ctrl Alt Del", systemImage: "keyboard") { WinIOSBridge.shared.sendCtrlAltDel() }
             if wants3D {
+                if display3D.renderer > 0 {
+                    Menu("Windows Displays", systemImage: "rectangle.on.rectangle") {
+                        Button("Display Settings") { sendDisplayCommand("ms-settings:display") }
+                        Button("PC Screen Only") { sendDisplayCommand("DisplaySwitch.exe /internal") }
+                        Button("Second Screen Only") { sendDisplayCommand("DisplaySwitch.exe /external") }
+                        Button("Duplicate Displays") { sendDisplayCommand("DisplaySwitch.exe /clone") }
+                    }
+                    .disabled(!vm.usbKeyboardReady || displayCommandTask != nil)
+                }
                 Button("Open Device Manager", systemImage: "display") {
                     sendDisplayCommand("devmgmt.msc")
                 }

@@ -312,7 +312,12 @@ final class VMViewModel: ObservableObject {
         if b.isJITLive && !b.isVMRunning && !b.isUnpacking && b.hasProvisionedMachine() && !didAutoLaunchAttempt {
             didAutoLaunchAttempt = true
             #if WINDOWSIOS_ON_DEVICE
-            recordLocalBoot()
+            if localVirtualDisplay && UserDefaults.standard.bool(forKey: "windows.experimental3D") &&
+                UserDefaults.standard.string(forKey: "windows.interrupted3D") == selectedLocalMachineID {
+                localMachineStatus = "The previous 3D session ended unexpectedly. Turn off VirtIO Display for a firmware boot, or tap Start Windows to retry."
+                return
+            }
+            guard recordLocalBoot() else { return }
             #endif
             b.prepareAndStart(with: nil)
             syncFromBridge()
@@ -347,16 +352,30 @@ final class VMViewModel: ObservableObject {
         localMachineStatus = ""
     }
 
-    private func recordLocalBoot() {
+    // Never replace or modify an earlier checkpoint. An APFS clone happens
+    // before VM writes. If cloning fails, leave manual full backup available.
+    private func recordLocalBoot() -> Bool {
+        if localVirtualDisplay && UserDefaults.standard.bool(forKey: "windows.experimental3D") &&
+            LocalMachineLibrary.restorePoints(selectedLocalMachineID).isEmpty {
+            do {
+                try LocalMachineLibrary.backup(selectedLocalMachineID, cloneOnly: true)
+                localMachineStatus = "Created a restore point before this 3D boot."
+            } catch {
+                localMachineStatus = "Could not clone this machine. Create a restore point in Windows Machines or turn off VirtIO Display to use the firmware display."
+                return false
+            }
+        }
         startedLocalMachineID = selectedLocalMachineID
         startedLocalPerformanceProfile = LocalPerformanceProfile.current
+        return true
     }
     #endif
 
     func startOrRetry() {
         #if WINDOWSIOS_ON_DEVICE
         guard canManageLocalMachines, !localMachineNeedsRelaunch else { return }
-        if WinIOSBridge.shared.isJITLive && WinIOSBridge.shared.hasProvisionedMachine() { recordLocalBoot() }
+        guard WinIOSBridge.shared.hasProvisionedMachine() else { return }
+        guard recordLocalBoot() else { return }
         #endif
         didAutoLaunchAttempt = true
         WinIOSBridge.shared.prepareAndStart(with: nil)

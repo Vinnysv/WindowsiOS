@@ -148,7 +148,15 @@ final class MetalCanvasUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
 
     private var fittedPicture: CGRect {
         let bridge = WinIOSBridge.shared
-        let size = framebufferSize ?? CGSize(width: Int(bridge.framebufferWidth), height: Int(bridge.framebufferHeight))
+        // Resolution can change at a WDDM modeset before the next UI poll.
+        // Use the same live aspect as the Metal presenter for touch input.
+        let size: CGSize
+        if bridge.wddmStatus > 0 || framebufferSize == nil {
+            let current = CGSize(width: Int(bridge.framebufferWidth), height: Int(bridge.framebufferHeight))
+            size = current.width > 0 && current.height > 0 ? current : (framebufferSize ?? .zero)
+        } else {
+            size = framebufferSize ?? .zero
+        }
         return DisplayZoom.fittedRect(in: bounds, framebuffer: size, fillsDisplay: fillsDisplay)
     }
 

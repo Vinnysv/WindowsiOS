@@ -127,6 +127,19 @@ static void expect(uint32_t result,uint32_t length) {
     CHECK(data_at(RESPONSE)==result);
     CHECK(read_bar(0x1000)==1 && !irq);
 }
+static void check_edid(unsigned target) {
+    enqueue((Hv3Header){.op=0x10a},(uint32_t[]){0,0},2);
+    expect(0x1104,1056);
+    CHECK(data_at(RESPONSE+24)==128);
+    const unsigned char *e = mem+RESPONSE+32, *d = e+54;
+    unsigned sum=0;
+    for(int i=0;i<128;i++) sum+=e[i];
+    CHECK(!(sum&255));
+    unsigned w=d[2]+((d[4]>>4)<<8), h=d[5]+((d[7]>>4)<<8);
+    unsigned total=(w+d[3]+((d[4]&15)<<8))*(h+d[6]+((d[7]&15)<<8));
+    CHECK(w==1280 && h==960 && total>0);
+    CHECK(((d[0]+256*d[1])*10000u+total/2)/total==target);
+}
 static void create_neptune(void) {
     uint32_t args[18]={4,7,0x74736574};
     enqueue((Hv3Header){.op=0x200,.ctx=52},args,18);
@@ -142,9 +155,11 @@ int main(void) {
     vm.main_ram=&vm.ram[0];vm.nram=1;vm.ram[0]=(HvRam){.host=mem,.size=sizeof mem};
     CHECK(!pthread_mutex_init(&fb.mu,NULL));
     unsetenv("HV_WINDOWS_3D");
+    setenv("HV_WINDOWS_3D_HZ","120",1);
     attach();CHECK(!attempts && !hv_virtio_gpu_status(v) && bus.dev[0]==&v->pci);
     CHECK(read_bar(4)==2 && read_bar(0x200c)==0 && !v->pci.bar_size[2]);
     negotiate(2);
+    check_edid(60);
     enqueue((Hv3Header){.op=0x100},NULL,0);expect(0x1101,408);
     enqueue((Hv3Header){.op=0x108},(uint32_t[]){0,0},2);expect(H3_ERR,24);
     write_bar(0x14,0,1); close_device();
@@ -154,7 +169,10 @@ int main(void) {
         attach();CHECK(hv_virtio_gpu_status(v)==-1 && !active && !bus.dev[0] && !v->pci.bar_size[2]);
         close_device();
     }
-    missing_cap=4;attach();CHECK(hv_virtio_gpu_status(v)==1 && read_bar(0x200c)==3);close_device();
+    unsetenv("HV_WINDOWS_3D_HZ");
+    missing_cap=4;attach();CHECK(hv_virtio_gpu_status(v)==1 && read_bar(0x200c)==3);
+    negotiate(27);check_edid(60);close_device();
+    setenv("HV_WINDOWS_3D_HZ","120",1);
     missing_cap=0;attach();
     CHECK(hv_virtio_gpu_status(v)==3 && bus.dev[0]==&v->pci);
     CHECK(read_bar(4)==27 && read_bar(0x200c)==4);
@@ -167,6 +185,7 @@ int main(void) {
     v->pci.on_decode_change(&v->pci);
     CHECK(hv_gpu_contains(&vm,aperture));
     negotiate(27);
+    check_edid(120);
     enqueue((Hv3Header){.op=0x100},NULL,0);expect(0x1101,408);
     enqueue((Hv3Header){.op=0x108},(uint32_t[]){3,0},2);expect(H3_INFO,40);
     CHECK(data_at(RESPONSE+24)==7 && data_at(RESPONSE+32)==60);

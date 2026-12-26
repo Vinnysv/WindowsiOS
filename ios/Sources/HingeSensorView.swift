@@ -18,16 +18,29 @@ final class PointerController {
     private var lastTapTime: CFTimeInterval = 0
     private var lastTapX: Double = 0.5
     private var lastTapY: Double = 0.5
+    private var lastMask: UInt8 = 0
+    private var tapSerial: UInt64 = 0
+    private var tapDown = false
+
+    // A release queued before another tap or a drag must not teleport
+    // the pointer back to its old location or release the new button.
+    private func endTap() {
+        guard tapDown else { return }
+        tapDown = false
+        WinIOSBridge.shared.sendTabletNormalizedX(cursorX, y: cursorY, buttons: heldButtons, wheel: 0)
+    }
 
     private init() {}
 
     func moveAbsolute(x: Double, y: Double, extraButtons: UInt8 = 0) {
+        endTap()
         cursorX = min(1.0, max(0.0, x))
         cursorY = min(1.0, max(0.0, y))
         WinIOSBridge.shared.sendTabletNormalizedX(cursorX, y: cursorY, buttons: heldButtons | extraButtons, wheel: 0)
     }
 
     func moveRelative(dxPoints: CGFloat, dyPoints: CGFloat, padWidth: CGFloat, padHeight: CGFloat, extraButtons: UInt8 = 0) {
+        endTap()
         // Natural laptop trackpad ballistics: fine pixel control at low speed, brisk traversal on flicks.
         let dist = hypot(Double(dxPoints), Double(dyPoints))
         let gain = min(2.35, 0.95 + dist * 0.055)
@@ -42,6 +55,7 @@ final class PointerController {
     }
 
     func setHeldButton(_ mask: UInt8, down: Bool) {
+        endTap()
         if down {
             heldButtons |= mask
         } else {
@@ -51,6 +65,7 @@ final class PointerController {
     }
 
     func scroll(steps: Int8) {
+        endTap()
         guard steps != 0 else { return }
         WinIOSBridge.shared.sendTabletNormalizedX(cursorX, y: cursorY, buttons: heldButtons, wheel: steps)
     }
@@ -58,9 +73,11 @@ final class PointerController {
     /// Direct-touch tap on the Windows display with automatic double-click coordinate snapping
     /// and hover-before-press sequencing for Windows 11 XAML / Desktop icons.
     func directTapAt(x: Double, y: Double, buttonMask: UInt8) {
+        endTap()
+        let accelerated = WinIOSBridge.shared.wddmStatus > 0
         let now = CACurrentMediaTime()
         let dist = hypot(x - lastTapX, y - lastTapY)
-        if now - lastTapTime < 0.40 && dist < 0.045 {
+        if lastMask == buttonMask && now - lastTapTime < 0.40 && dist < (accelerated ? 0.012 : 0.045) {
             // Snap rapid second tap to the exact pixel of the first tap so Win32 double-clicks register 100% reliably!
             cursorX = lastTapX
             cursorY = lastTapY
@@ -71,11 +88,25 @@ final class PointerController {
             lastTapY = cursorY
         }
         lastTapTime = now
+        lastMask = buttonMask
 
         let tx = cursorX
         let ty = cursorY
         // 1. Move cursor onto target so XAML hover states engage
         WinIOSBridge.shared.sendTabletNormalizedX(tx, y: ty, buttons: heldButtons, wheel: 0)
+        if accelerated {
+            // xHCI preserves button transitions even with motion coalescing.
+            // Enqueue position then down without a second trip to UIKit.
+            tapSerial &+= 1
+            let serial = tapSerial
+            tapDown = true
+            WinIOSBridge.shared.sendTabletNormalizedX(tx, y: ty, buttons: heldButtons | buttonMask, wheel: 0)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.028) { [weak self] in
+                guard let self, self.tapSerial == serial else { return }
+                self.endTap()
+            }
+            return
+        }
         // 2. Press button after 14 ms
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.014) { [weak self] in
             guard let self else { return }
@@ -90,6 +121,7 @@ final class PointerController {
 
     /// Trackpad tap-to-click at the current cursor position.
     func clickAtCurrent(buttonMask: UInt8) {
+        endTap()
         let tx = cursorX
         let ty = cursorY
         WinIOSBridge.shared.sendTabletNormalizedX(tx, y: ty, buttons: heldButtons | buttonMask, wheel: 0)
