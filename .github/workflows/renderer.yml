@@ -1,0 +1,41 @@
+name: Build iOS VirtIO renderer
+on:
+  push:
+    branches: [cpu-scaling]
+    paths: ['.github/workflows/renderer.yml','scripts/build_wddm_virgl.sh']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  renderer:
+    if: github.event.repository.private == false
+    runs-on: macos-26-intel
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Download pinned UTM iOS SDK from release workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -eo pipefail
+          gh api repos/utmapp/UTM/actions/artifacts/14412813611/zip > "$RUNNER_TEMP/root.zip"
+          echo "7793bd74af863b48226b63bca88a94c520dd3c8ee905836a515333f1923be4b3  $RUNNER_TEMP/root.zip" | shasum -a 256 -c
+          cd "$RUNNER_TEMP"
+          unzip -q root.zip sysroot.tgz
+          tar -xzf sysroot.tgz sysroot-ios-arm64/Frameworks sysroot-ios-arm64/include
+      - name: Build threaded Apple renderer with private backing files
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          source "$RUNNER_TEMP/venv/bin/activate"
+          pip install --only-binary=:all: meson==1.9.1 PyYAML==6.0.3
+          bash scripts/build_wddm_virgl.sh "$RUNNER_TEMP/sysroot-ios-arm64"
+          echo "$GITHUB_SHA" > build/wddm/revision.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: iOS-Virgl-${{ github.run_number }}
+          path: build/wddm/
+          retention-days: 1
+          if-no-files-found: error
