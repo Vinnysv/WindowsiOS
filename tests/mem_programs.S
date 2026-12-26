@@ -443,6 +443,37 @@ PROGRAM bursts
     ldr x24, [x11, #32]
 END bursts
 
+// Non-multiple trip counts, both directions and page crossings. The
+// read/modify/write loop requires both permissions before any iteration.
+PROGRAM streams
+    add x1, x0, #3992
+    mov x2, #43
+1:  ldr x3, [x1]
+    eor x3, x3, x2
+    str x3, [x1], #8
+    subs x2, x2, #1
+    b.ne 1b
+    mov x4, #39
+2:  ldr x5, [x1, #-8]!
+    add x8, x8, x5
+    subs x4, x4, #1
+    b.ne 2b
+    // The pointer is data here, so it cannot be replaced by a host address.
+    mov x12, #29
+3:  add x13, x1, #1
+    str x13, [x1], #8
+    subs x12, x12, #1
+    b.ne 3b
+    mov x12, #37
+4:  strb w12, [x1], #1
+    subs x12, x12, #1
+    b.ne 4b
+    mov x12, #1
+5:  strb w12, [x1], #1
+    subs x12, x12, #1
+    b.ne 5b
+END streams
+
 PROGRAM mmio
     str w1, [x0]
     ldr w2, [x0, #4]
