@@ -165,6 +165,7 @@ final class HingeObserverViewController: UIViewController {
     }
 
     private func installHingeObserverIfAvailable() {
+        #if !WINDOWSIOS_SDK26
         guard !didInstallHinge else { return }
         didInstallHinge = true
         guard NSClassFromString("UIHingeInteraction") != nil else { return }
@@ -183,6 +184,7 @@ final class HingeObserverViewController: UIViewController {
             }
             view.addInteraction(interaction)
         }
+        #endif
     }
 }
 

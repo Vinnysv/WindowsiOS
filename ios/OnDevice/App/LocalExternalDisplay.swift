@@ -64,6 +64,7 @@ private final class ExternalWindowsCanvas: UIView {
     }
 }
 
+#if !WINDOWSIOS_SDK26
 @available(iOS 27, *)
 struct LocalExternalDisplayRegistration: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> RegistrationController { RegistrationController() }
@@ -90,3 +91,4 @@ struct LocalExternalDisplayRegistration: UIViewControllerRepresentable {
         }
     }
 }
+#endif

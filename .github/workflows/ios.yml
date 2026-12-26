@@ -1,6 +1,11 @@
 name: Build Windows iOS
 on:
   workflow_dispatch:
+    inputs:
+      full:
+        type: boolean
+        default: false
+        description: "Use Xcode 27 on Apple Silicon to run the ARM64 core tests and build with foldable/display support"
   push:
     branches: [main]
     paths:
@@ -21,7 +26,7 @@ concurrency:
 jobs:
   build:
     if: github.event.repository.private == false
-    runs-on: xcode-27
+    runs-on: ${{ inputs.full && 'xcode-27' || 'macos-26-intel' }}
     timeout-minutes: 35
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -33,8 +38,8 @@ jobs:
       - name: Check Apple toolchain
         id: sdk
         run: |
-          test "$(uname -m)" = arm64
           xcodebuild -version
+          echo "arch=$(uname -m)" >> "$GITHUB_OUTPUT"
           echo "version=$(xcrun --sdk iphoneos --show-sdk-build-version)" >> "$GITHUB_OUTPUT"
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: deps
@@ -43,7 +48,8 @@ jobs:
           key: ios-deps-v1-${{ steps.sdk.outputs.version }}-${{ hashFiles('scripts/build_ios_deps.sh', 'scripts/build_windowsios_local.sh') }}
       - name: Install build tools
         run: |
-          brew install xcodegen libslirp
+          brew install xcodegen
+          if [[ "$(uname -m)" == arm64 ]]; then brew install libslirp; fi
           if [[ "${{ steps.deps.outputs.cache-hit }}" != true ]]; then
             brew install meson ninja pkgconf
           fi
@@ -51,10 +57,22 @@ jobs:
         if: steps.deps.outputs.cache-hit != 'true'
         run: |
           ./scripts/build_ios_deps.sh || { tail -n 80 work/ios_deps_build/*.log; exit 1; }
-      - name: Build the engine and run the core tests
+      - name: Cross-compile the engine for iPhone
         run: |
-          make -j"$(sysctl -n hw.ncpu)" all ios-lib
+          make -j"$(sysctl -n hw.ncpu)" ios-lib
+          xcrun lipo build/ios/libwinvm.a -verify_arch arm64
+      - name: Run ARM64 core tests on Apple Silicon
+        if: steps.sdk.outputs.arch == 'arm64'
+        run: |
+          make -j"$(sysctl -n hw.ncpu)" all
           make test-core
+      - name: Use the external StikDebug path with the iOS 26 SDK
+        if: steps.sdk.outputs.arch == 'x86_64'
+        run: |
+          # The SideStore variant does not ship the helper or its framework.
+          sed -i '' -e 's/ WINDOWSIOS_ON_DEVICE$/ WINDOWSIOS_ON_DEVICE WINDOWSIOS_SDK26/' \
+            -e '/^      - target: WindowsiOSJITHelper/,$d' ios/project-local.yml
+          grep -q WINDOWSIOS_SDK26 ios/project-local.yml
       - name: Package for local signing
         run: |
           sed -i '' -e 's/MARKETING_VERSION: "1.15"/MARKETING_VERSION: "1.16"/' \
