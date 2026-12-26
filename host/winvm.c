@@ -514,6 +514,16 @@ void hv_winvm_mouse(int dx,int dy,uint8_t buttons,int8_t wheel) {
     if (board.usb) hv_xhci_mouse(board.usb,dx,dy,buttons,wheel);
 }
 
+int hv_winvm_mouse_ready(void) {
+    HvXhci *x=board.usb;
+    if (!x) return 0;
+    pthread_mutex_lock(&x->mu);
+    int slot=x->mouse_slot;
+    int active=slot>=1 && slot<=HV_XHCI_SLOTS && x->slots[slot].ep_running[3];
+    pthread_mutex_unlock(&x->mu);
+    return active;
+}
+
 void hv_winvm_input_times(uint64_t stats[4]) {
     HvXhci *x=board.usb;
     if (!x) return;

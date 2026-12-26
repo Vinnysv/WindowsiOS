@@ -54,6 +54,7 @@ void hv_winvm_key_linux(uint16_t code, int down);
 void hv_winvm_tablet(double x_norm, double y_norm, uint8_t buttons, int8_t wheel);
 void hv_winvm_mouse(int dx,int dy,uint8_t buttons,int8_t wheel);
 void hv_winvm_input_times(uint64_t stats[4]);
+int hv_winvm_mouse_ready(void);
 /* NULL removes the virtual gamepad. */
 void hv_winvm_gamepad(const HvGamepadState *state);
 void hv_winvm_send_ctrl_alt_del(void);

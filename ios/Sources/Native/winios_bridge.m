@@ -364,6 +364,25 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     return tr != 0;
 }
 
+- (BOOL)usbMouseReady { return _vmRunning && hv_winvm_mouse_ready(); }
+
+- (uint64_t)usbMouseReports {
+    uint64_t totals[4]={0};
+    if (_vmRunning) hv_winvm_input_times(totals);
+    return totals[0];
+}
+
+- (NSString *)dockReport {
+    uint64_t totals[4]={0};
+    if (_vmRunning) hv_winvm_input_times(totals);
+    uint32_t mode=atomic_load(&active_output_size);
+    NSString *output=mode ? [NSString stringWithFormat:@"%u × %u",mode>>16,mode&65535] : @"Phone or system mirror";
+    NSString *delay=totals[1] ? [NSString stringWithFormat:@"%.2f ms average",totals[2]/(1000.0*totals[1])] : @"No samples";
+    return [NSString stringWithFormat:@"Windows  %u × %u\nOutput  %@\nUSB keyboard  %@\nUSB mouse  %@\nMouse reports  %llu\nUSB queue  %@",
+        self.framebufferWidth,self.framebufferHeight,output,self.usbKeyboardReady ? @"Ready" : @"Waiting",
+        self.usbMouseReady ? @"Ready" : @"Waiting",totals[0],delay];
+}
+
 - (uint64_t)usbEventsDelivered {
     if (!_vmRunning) return 0;
     uint64_t d = 0;

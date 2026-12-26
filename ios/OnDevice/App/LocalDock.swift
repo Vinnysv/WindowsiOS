@@ -21,6 +21,17 @@ final class LocalDock: ObservableObject {
     private var residualX: Float = 0
     private var residualY: Float = 0
     private var generation = 0
+    private var tabletMouse = false
+    private var motions: UInt64 = 0
+
+    var diagnostic: String {
+        let detected = "iOS mouse  " + (hasMouse ? "Detected" : "Unavailable") +
+            "\niOS keyboard  " + (hasKeyboard ? "Detected" : "Unavailable") +
+            "\nMotion events  " + String(motions) +
+            "\nMouse route  " + (tabletMouse ? "Tablet" : "Relative") +
+            "\nEthernet route  " + (ethernet ? "Active" : "Not detected")
+        return detected + "\n\n" + WinIOSBridge.shared.dockReport
+    }
 
     var summary: String {
         var items: [String] = []
@@ -34,7 +45,7 @@ final class LocalDock: ObservableObject {
         generation == token && UIApplication.shared.applicationState == .active && WinIOSBridge.shared.isVMRunning
     }
 
-    func update(input: Bool) {
+    func update(input: Bool, preferTablet: Bool) {
         if path == nil {
             let monitor = NWPathMonitor()
             monitor.pathUpdateHandler = { [weak self] status in
@@ -44,10 +55,12 @@ final class LocalDock: ObservableObject {
             monitor.start(queue: DispatchQueue(label: "WindowsiOS.Desk.Network"))
             path = monitor
         }
-        let nextMouse = input ? GCMouse.mice().first?.mouseInput : nil
+        let nextMouse = input ? (GCMouse.current ?? GCMouse.mice().first)?.mouseInput : nil
         let nextKeyboard = input ? GCKeyboard.coalesced?.keyboardInput : nil
-        guard mouse !== nextMouse || keyboard !== nextKeyboard else { return }
+        let toTablet = preferTablet || !WinIOSBridge.shared.usbMouseReady
+        guard mouse !== nextMouse || keyboard !== nextKeyboard || (toTablet != tabletMouse && buttons == 0) else { return }
         releaseInput()
+        tabletMouse = toTablet
         keyboard = nextKeyboard
         mouse = nextMouse
         hasMouse = mouse != nil
@@ -69,6 +82,16 @@ final class LocalDock: ObservableObject {
             guard dx.isFinite, dy.isFinite else { return }
             Task { @MainActor [weak self] in
                 guard let self, self.valid(token) else { return }
+                self.motions &+= 1
+                if self.tabletMouse {
+                    let p=PointerController.shared
+                    let width=Double(WinIOSBridge.shared.framebufferWidth)
+                    let height=Double(WinIOSBridge.shared.framebufferHeight)
+                    if width>0 && height>0 {
+                        p.moveAbsolute(x:p.cursorX + Double(dx)/width, y:p.cursorY - Double(dy)/height)
+                    }
+                    return
+                }
                 self.residualX += min(32766,max(-32766,dx))
                 self.residualY -= min(32766,max(-32766,dy))
                 let x = Int32(self.residualX), y = Int32(self.residualY)
@@ -84,7 +107,11 @@ final class LocalDock: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self, self.valid(token) else { return }
                     if down { self.buttons |= bit } else { self.buttons &= ~bit }
-                    WinIOSBridge.shared.sendMouse(dx:0,dy:0,buttons:self.buttons,wheel:0)
+                    if self.tabletMouse {
+                        if bit <= 4 { PointerController.shared.setHeldButton(bit, down:down) }
+                    } else {
+                        WinIOSBridge.shared.sendMouse(dx:0,dy:0,buttons:self.buttons,wheel:0)
+                    }
                 }
             }
         }
@@ -103,7 +130,8 @@ final class LocalDock: ObservableObject {
                 let steps = Int8(self.wheel.rounded(.towardZero))
                 self.wheel -= Float(steps)
                 if steps != 0 {
-                    WinIOSBridge.shared.sendMouse(dx:0,dy:0,buttons:self.buttons,wheel:steps)
+                    if self.tabletMouse { PointerController.shared.scroll(steps:steps) }
+                    else { WinIOSBridge.shared.sendMouse(dx:0,dy:0,buttons:self.buttons,wheel:steps) }
                 }
             }
         }
@@ -122,7 +150,10 @@ final class LocalDock: ObservableObject {
         keyboard = nil
         for code in pressed { WinIOSBridge.shared.sendKeyHid(code, down:false) }
         pressed.removeAll()
-        if buttons != 0 { WinIOSBridge.shared.sendMouse(dx:0,dy:0,buttons:0,wheel:0) }
+        if buttons != 0 {
+            if tabletMouse { PointerController.shared.setHeldButton(buttons & 7, down:false) }
+            else { WinIOSBridge.shared.sendMouse(dx:0,dy:0,buttons:0,wheel:0) }
+        }
         buttons = 0
         residualX = 0
         residualY = 0

@@ -13,6 +13,8 @@ struct WindowsGuestView: View {
     @Environment(\.scenePhase) private var phase
     @StateObject private var dock = LocalDock()
     @AppStorage("windows.dockInput") private var dockInput = true
+    @AppStorage("windows.tabletMouse") private var tabletMouse = false
+    @State private var showDockReport = false
     @State private var display3D = Display3DStatus()
     @State private var showing3DStatus = false
     @State private var confirmWindowTest = false
@@ -28,7 +30,7 @@ struct WindowsGuestView: View {
 
     private var wants3D: Bool { vm.localVirtualDisplay && experimental3D }
     private var useDock: Bool {
-        dockInput && vm.hasExternalDisplay && vm.usesExternalDisplay &&
+        dockInput &&
         phase == .active && vm.isVMRunning && !vm.systemKeyboardVisible &&
         !showingControllerProfiles && !showingPerformance && !showingSharedFiles &&
         vm.activeSafariURL == nil && displayCommandTask == nil
@@ -168,6 +170,16 @@ struct WindowsGuestView: View {
             .offset(x: -safe.leading, y: -safe.top)
         }
         .background { Color.black.ignoresSafeArea() }
+        #if !WINDOWSIOS_SDK26
+        .background(alignment: .topLeading) {
+            if #available(iOS 27, *) {
+                LocalExternalDisplayRegistration()
+                    .frame(width: 1, height: 1)
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
+        }
+        #endif
         .ignoresSafeArea(.keyboard)
         .preferredColorScheme(.dark)
         .statusBarHidden()
@@ -183,7 +195,7 @@ struct WindowsGuestView: View {
         .task(id: useDock) { @MainActor in
             let enabled = useDock
             while !Task.isCancelled {
-                dock.update(input: enabled)
+                dock.update(input: enabled, preferTablet: tabletMouse)
                 do { try await Task.sleep(for: .milliseconds(750)) }
                 catch { return }
             }
@@ -206,6 +218,11 @@ struct WindowsGuestView: View {
             Button("OK", role: .cancel) {}
         } message: {
             Text(display3D.message)
+        }
+        .alert("Mouse, keyboard and monitor", isPresented: $showDockReport) {
+            Button("Done", role: .cancel) {}
+        } message: {
+            Text(dock.diagnostic)
         }
         .alert("Check Windows display and input?", isPresented: $confirmWindowTest) {
             Button("Run Check", action: runWindowTest)
@@ -342,8 +359,12 @@ struct WindowsGuestView: View {
                 Text("Full Screen").tag(PostureMode.fullScreen)
                 Text("Laptop").tag(PostureMode.laptop)
             }
-            if vm.hasExternalDisplay {
+            Menu("Mouse and Keyboard", systemImage: "computermouse") {
                 Toggle("Dock Mouse and Keyboard", isOn: $dockInput)
+                Toggle("Use Tablet for Mouse", isOn: $tabletMouse).disabled(!dockInput)
+                Button("Connection Details") { showDockReport = true }
+            }
+            if vm.hasExternalDisplay {
                 Toggle("Use External Display", isOn: Binding(
                     get: { vm.usesExternalDisplay },
                     set: { WinIOSBridge.shared.usesExternalDisplay = $0 }

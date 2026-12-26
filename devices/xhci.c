@@ -374,7 +374,9 @@ static int control(HvXhci *x, HvXhciSlot *sl, const uint8_t setup[8], uint8_t *o
             src = tmp, len = sizeof x->gamepad_state;
         } else if (is_mouse) {
             memset(tmp,0,6);
+            pthread_mutex_lock(&x->mu);
             tmp[0]=x->mouse_buttons;
+            pthread_mutex_unlock(&x->mu);
             src=tmp;len=6;
         } else if (is_tab) src = x->tab_state, len = 6;
         else src = x->state, len = 8;
@@ -849,10 +851,10 @@ static void reset(HvXhci *x) {
     x->tab_slot = 0;
     x->gamepad_slot = 0;
     x->mouse_slot = 0;
-    x->mhead = x->mtail = 0;
-    x->mouse_buttons = 0;
     pthread_mutex_lock(&x->mu);
     ports_connect_init(x);
+    x->mhead = x->mtail = 0;
+    x->mouse_buttons = 0;
     x->gamepad_head = x->gamepad_tail = 0;
     if (x->gamepad_connected) {
         memcpy(x->gamepad_reports[x->gamepad_tail++], x->gamepad_state, sizeof x->gamepad_state);
