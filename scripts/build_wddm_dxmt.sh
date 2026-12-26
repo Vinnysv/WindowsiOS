@@ -29,6 +29,7 @@ fetch_source() {
     test "$(git -C "$dest" rev-parse HEAD)" = "$rev"
 }
 fetch_source "$src" https://github.com/utmapp/dxmt.git "$dxmt"
+python3 "$root/scripts/dxmt_ios_memory.py" "$src"
 test "$(git -C "$src" rev-parse HEAD:include/native/directx)" = "$headers"
 grep -Fxq "revision = $dxn" "$src/subprojects/directx-native.wrap"
 fetch_source "$src/include/native/directx" https://github.com/misyltoad/mingw-directx-headers.git "$headers"
