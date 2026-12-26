@@ -36,7 +36,7 @@ for suite in classify operand jit mem mmu exc; do
     timeout 25 "${run[@]}" "$b/$suite" > "$b/$suite.txt" || { tail -60 "$b/$suite.txt";exit 1; }
     tail -2 "$b/$suite.txt"
 done
-for mask in ${PASSES:-0 7 23 31 31 23 7 0 23 31 0 7 7 0 31 23}; do
+for mask in ${PASSES:-0 23 55 87 119 119 87 55 23 0 55 87 119 0 23 23 0 119 87 55}; do
     echo "== passes $mask"
     HV_TRANSLATION_PASSES=$mask timeout 30 "${run[@]}" "$b/bench"
 done

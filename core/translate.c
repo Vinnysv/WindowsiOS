@@ -37,13 +37,14 @@ enum { OOL_EXIT, OOL_SLOW, OOL_SYS, OOL_MRS, OOL_GROUP, OOL_POLL };
 
 /* Independent code generation passes for paired regression runs. The mask
    is fixed for the lifetime of the process and sampled once per block. */
-enum { OPT_REGISTER=1, OPT_LOOP=2, OPT_BURST=4, OPT_EXACT=8, OPT_STREAM=16 };
+enum { OPT_REGISTER=1, OPT_LOOP=2, OPT_BURST=4, OPT_EXACT=8, OPT_STREAM=16,
+       OPT_DUAL=32, OPT_REFILL=64 };
 static unsigned translation_passes(void) {
     static __thread int initialized;
     static __thread unsigned mask;
     if (!initialized) {
         const char *s = getenv("HV_TRANSLATION_PASSES");
-        mask = s ? (unsigned)strtoul(s,NULL,0) : OPT_REGISTER|OPT_LOOP|OPT_BURST|OPT_STREAM;
+        mask = s ? (unsigned)strtoul(s,NULL,0) : OPT_REGISTER|OPT_LOOP|OPT_BURST|OPT_STREAM|OPT_DUAL|OPT_REFILL;
         initialized=1;
     }
     return mask;
@@ -1224,9 +1225,13 @@ static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc, int from_exc
         put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
     }
     put(e, CBNZ_X(U));
-    /* Writeback forms change their base, and the retry recomputes it: those
-       (and synthetic excl CAS or vector forms) go straight to the helper. */
-    int can_refill = !vec_kind && (!rmw || !from_excl) && op.mode != HV_ADDR_PRE && op.mode != HV_ADDR_POST && op.bytes <= 64 && !e->slow_mem;
+    /* The tag branch precedes the memory op and its writeback. Ordinary
+       pre/post-index forms can retry from the original register state.
+       Vector structures and synthetic exclusive operations retain the slow path. */
+    int writeback=op.mode==HV_ADDR_PRE || op.mode==HV_ADDR_POST;
+    int retry_base=(e->passes & OPT_REFILL) && (op.kind==HV_MEM_SINGLE || op.kind==HV_MEM_PAIR) &&
+                   (op.vec || op.rn==31 || (op.rn!=op.rt && (op.kind!=HV_MEM_PAIR || op.rn!=op.rt2)));
+    int can_refill = !vec_kind && (!rmw || !from_excl) && (!writeback || retry_base) && op.bytes <= 64 && !e->slow_mem;
     /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 10 align, bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
     uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(host_align ? 1u << 10 : 0) |
                                    (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
@@ -2219,19 +2224,33 @@ static unsigned translate_burst(Emit *e,const uint32_t *code,uint32_t left) {
     return count;
 }
 
-/* Version small loops that advance one pointer by a fixed stride. On a
-   matching mapping, run several iterations on a *host* pointer in x15.
-   Each iteration retains its original loop predicate and all observable
-   writes. x7 keeps the mapping delta for reconstructing the guest pointer
-   on either exit. A guard miss executes the normal translation below it.
-   Excludes flag-changing instrumentation, helpers, address escape, branches
-   inside the body, system/atomic operations and borrowed-register operands. */
+typedef struct {
+    int base, delta, lo, hi, read, write;
+} Stream;
+
+static void stream_commit(Emit *e,const Stream streams[2],unsigned count) {
+    if (count==2) {
+        put(e,SUB_X(streams[1].base,6,7));
+        put(e,LDR_X(7,28,HV_CPU_GADDEND));
+    }
+    put(e,SUB_X(streams[0].base,15,7));
+}
+
+/* Version small loops that advance one or two pointers by fixed strides.
+   All pages and all permissions must pass before the first memory effect.
+   Keep host pointers in x15 and x6. The final addend stays in x7; save the
+   first in a per-CPU slot only when the loop needs two. Reconstruct both
+   guest pointers at every exit, including a partially completed batch.
+   Excludes helpers, address escape, branches inside the body, special
+   memory semantics and borrowed-register operands. A miss takes the
+   normal instruction-by-instruction translation without touching memory. */
 static void stream_loop(Emit *e, const uint32_t *code, unsigned max) {
     if (e->no_ijc || e->m->trace || e->slow_mem || e->flat || check_exits_always() ||
         e->m->jit.capacity < 4096 || !(e->passes & OPT_STREAM) || e->n) return;
     enum { LIMIT=16, LANES=8 };
     uint32_t body[LIMIT], touched=0;
-    int base=-1,delta=0,lo=0,hi=0,rd=0,wr=0;
+    Stream streams[2]={0};
+    unsigned count=0;
     unsigned n=0;
     for (; n<max && n<LIMIT; n++) {
         uint64_t pc=e->block_va+4*n;
@@ -2242,6 +2261,20 @@ static void stream_loop(Emit *e, const uint32_t *code, unsigned max) {
         if ((e->flags & HV_BLOCK_FPOFF) && is_fp_insn(word)) return;
         HvInsnKind kind=hv_classify(word);
         if (kind==HV_INSN_COPY) {
+            /* A pointer bump without flags is affine even when separated
+               from its load/store. Never substitute a comparison or ADD W. */
+            if ((e->passes & OPT_DUAL) && (word & 0xbfc00000u)==0x91000000u &&
+                ((word>>5)&31)==(word&31)) {
+                unsigned k=0;
+                while(k<count && (unsigned)streams[k].base!=(word&31)) k++;
+                if(k<count) {
+                    int amount=(int)((word>>10)&4095);
+                    streams[k].delta+=(word&(1u<<30))?-amount:amount;
+                    unsigned reg=k?6:15;
+                    body[n]=(word&~1023u)|(reg<<5)|reg;
+                    continue;
+                }
+            }
             uint32_t fields=hv_gpr_fields(word);
             for(int f=0;f<4;f++) if(fields&(1u<<f)) {
                 int reg=hv_field_reg(word,f);
@@ -2252,55 +2285,78 @@ static void stream_loop(Emit *e, const uint32_t *code, unsigned max) {
             continue;
         }
         HvMemOp op;
-        if(kind!=HV_INSN_MEMORY || hv_mem_decode(word,&op) || !group_op(&op) ||
-           op.rn==31 || (base!=-1 && base!=op.rn)) return;
+        if(kind!=HV_INSN_MEMORY || hv_mem_decode(word,&op) || !group_op(&op) || op.rn==31) return;
         if(!op.vec) {
             if(is_stolen(op.rt) || (op.kind==HV_MEM_PAIR && is_stolen(op.rt2))) return;
             touched|=1u<<op.rt;
             if(op.kind==HV_MEM_PAIR)touched|=1u<<op.rt2;
         }
-        base=op.rn;
-        int off=delta+(op.mode==HV_ADDR_POST?0:(int)op.imm);
-        if(!(rd|wr) || off<lo) lo=off;
-        if(!(rd|wr) || off+(int)op.bytes>hi) hi=off+(int)op.bytes;
-        rd|=op.load; wr|=op.store;
-        if(op.mode!=HV_ADDR_OFFSET) delta+=(int)op.imm;
-        body[n]=(word&~(31u<<5))|(15u<<5);
+        unsigned k=0;
+        while(k<count && streams[k].base!=op.rn) k++;
+        if(k==count) {
+            if(count==2 || (count && !(e->passes&OPT_DUAL)))return;
+            streams[count++].base=op.rn;
+        }
+        Stream *s=&streams[k];
+        int off=s->delta+(op.mode==HV_ADDR_POST?0:(int)op.imm);
+        if(!(s->read|s->write) || off<s->lo) s->lo=off;
+        if(!(s->read|s->write) || off+(int)op.bytes>s->hi) s->hi=off+(int)op.bytes;
+        s->read|=op.load; s->write|=op.store;
+        if(op.mode!=HV_ADDR_OFFSET) s->delta+=(int)op.imm;
+        body[n]=(word&~(31u<<5))|((k?6u:15u)<<5);
     }
-    if (n==max || n==LIMIT || base<0 || !delta || (touched & (1u<<base))) return;
+    if (n==max || n==LIMIT || !count) return;
     /* Single-page proof bounds every iteration, in either direction.
        Keep fallback frequency and worst-case time between polls bounded. */
-    int extra=delta*(LANES-1);
-    if(extra<0)lo+=extra;else hi+=extra;
-    if(hi-lo>768 || lo < -4095 || lo>4095)return;
-    int table=!(e->flags & HV_BLOCK_EL1)?0:(e->flags & HV_BLOCK_PAN)?2:1;
-    burst_address(e,base,lo);
-    uint32_t slot=put_tlb_slot(e,7,6,table);
-    uint32_t miss[2],ends[LANES];
-    unsigned guards=0;
-    for(unsigned k=0;k<2;k++) {
-        if (k ? !wr : !rd) continue;
-        put(e,LDR_X(15,7,slot+8*k));
-        put(e,SUB_X(15,6,15));
-        put_add_imm(e,15,15,hi-lo-1-HV_TLB_ADJ);
-        put(e,UBFM_X(15,15,HV_TLB_PAGE_BITS,63));
-        miss[guards++]=e->n;
-        put(e,CBNZ_X(15));
+    unsigned lanes=LANES;
+    for(unsigned k=0;k<count;k++){
+        Stream *s=&streams[k];
+        if (!s->delta || (touched & (1u<<s->base)))return;
+        while (lanes>1 && s->hi-s->lo+abs(s->delta)*((int)lanes-1)>768)lanes/=2;
+        if(lanes<2 || (lanes<LANES && !(e->passes & OPT_DUAL)))return;
     }
-    put(e,LDR_X(7,7,slot+24));
-    put(e,ADD_LSL(15,base,7,0));
-    for(unsigned k=0;k<LANES;k++) {
+    for(unsigned k=0;k<count;k++){
+        Stream *s=&streams[k];
+        int extra=s->delta*((int)lanes-1);
+        if(extra<0)s->lo+=extra;else s->hi+=extra;
+        if(s->lo < -4095 || s->lo>4095)return;
+    }
+    int table=!(e->flags & HV_BLOCK_EL1)?0:(e->flags & HV_BLOCK_PAN)?2:1;
+    uint32_t miss[4],ends[LANES];
+    unsigned guards=0;
+    for(unsigned i=0;i<count;i++){
+        Stream *s=&streams[i];
+        burst_address(e,s->base,s->lo);
+        uint32_t slot=put_tlb_slot(e,7,6,table);
+        for(unsigned k=0;k<2;k++) {
+            if (k ? !s->write : !s->read) continue;
+            put(e,LDR_X(15,7,slot+8*k));
+            put(e,SUB_X(15,6,15));
+            put_add_imm(e,15,15,s->hi-s->lo-1-HV_TLB_ADJ);
+            put(e,UBFM_X(15,15,HV_TLB_PAGE_BITS,63));
+            miss[guards++]=e->n;
+            put(e,CBNZ_X(15));
+        }
+        put(e,LDR_X(7,7,slot+24));
+        if (i+1<count)put(e,STR_X(7,28,HV_CPU_GADDEND));
+    }
+    if (count==2) {
+        put(e,ADD_LSL(6,streams[1].base,7,0));
+        put(e,LDR_X(15,28,HV_CPU_GADDEND));
+        put(e,ADD_LSL(15,streams[0].base,15,0));
+    } else put(e,ADD_LSL(15,streams[0].base,7,0));
+    for(unsigned k=0;k<lanes;k++) {
         for(unsigned j=0;j<n;j++)put(e,body[j]);
         ends[k]=e->n;
         put(e,0x54000000u | ((code[n]&15)^1)); /* inverted original condition */
     }
-    put(e,SUB_X(base,15,7));
+    stream_commit(e,streams,count);
     put(e,0xb9400000u | (HV_CPU_EXIT_REQ / 4)<<10 | 28<<5 | 6);
     put(e,0x35000000u | 6);
     put_ool(e,(Ool){.kind=OOL_POLL,.pc=e->block_va});
     put(e,B_OP | ((0u-e->n)&0x3ffffffu));
-    for(unsigned k=0;k<LANES;k++)link_here(e,ends[k],0);
-    put(e,SUB_X(base,15,7));
+    for(unsigned k=0;k<lanes;k++)link_here(e,ends[k],0);
+    stream_commit(e,streams,count);
     e->cur_pc=e->block_va+4*n;
     put_branch_exit(e,e->cur_pc+4,1);
     for(unsigned k=0;k<guards;k++)link_here(e,miss[k],0);

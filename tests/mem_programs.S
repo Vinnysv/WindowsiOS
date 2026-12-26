@@ -472,6 +472,23 @@ PROGRAM streams
 5:  strb w12, [x1], #1
     subs x12, x12, #1
     b.ne 5b
+    // Dual stream with unequal strides, a crossing and an early exit.
+    add x1, x0, #3800
+    add x2, x0, #4, lsl #12
+    mov x3, #109
+6:  ldr w9, [x1], #4
+    str x9, [x2]
+    add x2, x2, #8
+    subs x3, x3, #1
+    b.ne 6b
+    // Overlap must preserve cross-iteration dependencies.
+    sub x1, x2, #48
+    add x2, x1, #8
+    mov x3, #19
+7:  ldr x10, [x1], #8
+    str x10, [x2], #8
+    subs x3, x3, #1
+    b.ne 7b
 END streams
 
 PROGRAM mmio
