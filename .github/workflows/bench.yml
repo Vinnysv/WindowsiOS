@@ -1,0 +1,42 @@
+name: Build ARM64 guest benchmark
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['tools/bench/**', '.github/workflows/bench.yml']
+permissions:
+  contents: read
+concurrency:
+  group: bench-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  guest:
+    if: github.event.repository.private == false
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Verify compiler and build native ARM64 EXE
+        shell: pwsh
+        run: |
+          $name = 'llvm-mingw-20261215-ucrt-x86_64'
+          $zip = "$env:RUNNER_TEMP/$name.zip"
+          curl.exe --fail --silent --show-error --location --retry 3 "https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/$name.zip" -o $zip
+          if ((Get-FileHash -LiteralPath $zip).Hash -ne '3a8a99a53ba23f48e8f9c41214e3170a97aeb1b0b7d9dd2eb4e2c514669a2797') { throw 'Unexpected compiler digest' }
+          7z.exe x -y "-o$env:RUNNER_TEMP" $zip
+          if ($LASTEXITCODE) { throw 'Compiler unpack failed' }
+          python tools/bench/build.py --bin "$env:RUNNER_TEMP/$name/bin"
+          if ($LASTEXITCODE) { throw 'Compiler failed' }
+          Copy-Item tools/bench/*.cmd -Destination build/bench
+          (Get-FileHash build/bench/QuickBench.exe).Hash | Set-Content build/bench/SHA256.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Guest-bench-${{ github.run_number }}
+          path: |
+            build/bench/QuickBench.exe
+            build/bench/*.cmd
+            build/bench/SHA256.txt
+          retention-days: 1
+          if-no-files-found: error
