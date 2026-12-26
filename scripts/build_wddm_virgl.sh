@@ -61,6 +61,13 @@ unit.write_text(text)
 # Its upstream .pc files contain absolute paths to a different build host.
 lib=tmp/'lib'
 lib.mkdir()
+view=tmp/'include'
+view.mkdir()
+for path in (sysroot/'include').iterdir():
+    if path.name != 'directx-native':
+        (view/path.name).symlink_to(path)
+(view/'directx-native').symlink_to(tmp/'directx-native/include/directx-native')
+assert 'PFN_dxn_set_executable_path' in (view/'directx-native/dxn_embedder.h').read_text()
 for name,framework,version in [('epoxy','epoxy.0','1.5.9'),('vulkan','vulkan.1','1.4.337'),
                               ('directx-native-headers',None,'1.0')]:
     libs=''
@@ -69,7 +76,7 @@ for name,framework,version in [('epoxy','epoxy.0','1.5.9'),('vulkan','vulkan.1',
         if not file.is_file():raise SystemExit(f'Missing {file}')
         (lib/f'lib{name}.dylib').symlink_to(file)
         libs=f'-L"{lib}" -l{name}'
-    inc = sysroot/'include' if framework else tmp/'directx-native/include'
+    inc = view
     (lib/f'{name}.pc').write_text(f"""Name: {name}
 Description: UTM iOS dependency
 Version: {version}
@@ -81,7 +88,7 @@ epoxy_has_glx=0
 for header in [tmp/'directx-native/include/directx-native/dxn_embedder.h', sysroot/'include/epoxy/egl.h']:
     if not header.is_file():raise SystemExit(f'Missing {header}')
 flags=['-target','arm64-apple-ios17.0','-isysroot',str(sdk)]
-includes=['-I'+str(tmp/'directx-native/include'),'-I'+str(sysroot/'include')]
+includes=['-I'+str(view)]
 pkg=shutil.which('pkg-config')
 if not pkg:raise SystemExit('pkg-config is required')
 (tmp/'ios.ini').write_text(f"""[binaries]
@@ -103,8 +110,8 @@ pkg_config_libdir = '{lib}'
 [built-in options]
 c_args = {flags+includes!r}
 objc_args = {flags+includes!r}
-c_link_args = {flags+['-Wl,-headerpad_max_install_names']!r}
-objc_link_args = {flags+['-Wl,-headerpad_max_install_names']!r}
+c_link_args = {flags+['-Wl,-headerpad_max_install_names,-no_adhoc_codesign']!r}
+objc_link_args = {flags+['-Wl,-headerpad_max_install_names,-no_adhoc_codesign']!r}
 """)
 PY
 unset PKG_CONFIG_PATH PKG_CONFIG_SYSROOT_DIR
@@ -113,7 +120,11 @@ meson setup "$tmp/obj" "$src" --prefix="$tmp/install" --cross-file="$tmp/ios.ini
     --wrap-mode=nodownload --buildtype=release --default-library=shared \
     -Dtests=false -Dplatforms=egl -Dcheck-gl-errors=false -Dvenus=true \
     -Dneptune=true -Dvulkan-dload=false -Drender-server-mode=thread -Drender-server-worker=thread
-meson compile -C "$tmp/obj" virglrenderer
+if ! meson compile -C "$tmp/obj" virglrenderer > "$tmp/log" 2>&1; then
+    grep -E 'FAILED:|error:|Undefined symbols|ld: ' "$tmp/log" | head -60 || true
+    tail -25 "$tmp/log"
+    exit 1
+fi
 file="$out/virglrenderer.1"
 cp -L "$tmp/obj/src/libvirglrenderer.1.dylib" "$file"
 xcrun lipo "$file" -verify_arch arm64
