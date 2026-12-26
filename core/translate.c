@@ -33,7 +33,21 @@ typedef struct {
     uint8_t cold; /* the instruction is in the cold part */
 } LitFix;
 
-enum { OOL_EXIT, OOL_SLOW, OOL_SYS, OOL_MRS, OOL_GROUP };
+enum { OOL_EXIT, OOL_SLOW, OOL_SYS, OOL_MRS, OOL_GROUP, OOL_POLL };
+
+/* Independent code generation passes for paired regression runs. The mask
+   is fixed for the lifetime of the process and sampled once per block. */
+enum { OPT_REGISTER=1, OPT_LOOP=2, OPT_BURST=4, OPT_EXACT=8 };
+static unsigned translation_passes(void) {
+    static __thread int initialized;
+    static __thread unsigned mask;
+    if (!initialized) {
+        const char *s = getenv("HV_TRANSLATION_PASSES");
+        mask = s ? (unsigned)strtoul(s,NULL,0) : OPT_REGISTER|OPT_LOOP|OPT_BURST|OPT_EXACT;
+        initialized=1;
+    }
+    return mask;
+}
 
 typedef struct {
     uint32_t at;        /* the branch that jumps here */
@@ -107,6 +121,9 @@ typedef struct {
     int nogroup;                        /* translating plain (copies, or the retry when they do not fit) */
     int u_live, u_prev;                 /* slot + 1 when x15 holds that group's addend after the last instruction */
     int overflow;
+    unsigned passes;
+    uint32_t resident, dirty; /* guest x6/x7/x15 live across an ALU sequence */
+    uint64_t block_va;
 } Emit;
 
 static __thread Emit E; /* each CPU translates on its own thread, outside the translation lock */
@@ -552,6 +569,53 @@ static uint32_t slot_of(int reg) {
     return reg == 31 ? HV_CPU_SP : HV_CPU_X(reg);
 }
 
+/* Blocks enter and leave with the original ABI. Between boundaries, treat
+   the borrowed GPRs as real registers instead of expanding every use into
+   a load/store pair. Only pure copies can join this region. Memory accesses,
+   branches, helpers, exceptions and block ends require committed state. */
+static void commit_registers(Emit *e) {
+    uint32_t mask=e->dirty;
+    if ((mask & 0xc0u)==0xc0u) {
+        put(e,STP_X(6,7,28,HV_CPU_X(6)));
+        mask &= ~0xc0u;
+    }
+    while (mask) {
+        int r=__builtin_ctz(mask);
+        mask &= mask-1;
+        put(e,STR_X(r,28,slot_of(r)));
+    }
+    e->resident=e->dirty=0;
+}
+
+static int copy_in_registers(Emit *e,uint32_t insn) {
+    uint32_t fields=hv_gpr_fields(insn), reads=0, writes=0;
+    for(int f=0; f<4; ++f) {
+        if(!(fields & (1u<<f))) continue;
+        int r=hv_field_reg(insn,f);
+        if (r==18 || r==28) return 0;
+        if (!is_free(r)) continue;
+        if (!f) {
+            writes |= 1u<<r;
+            if ((insn & 0x7f800000)!=0x72800000 && (insn & 0x7f800000)!=0x33000000) continue;
+        }
+        reads |= 1u<<r;
+    }
+    uint32_t missing=reads & ~e->resident;
+    if ((missing & 0xc0u)==0xc0u) {
+        put(e,LDP_X(6,7,28,HV_CPU_X(6)));
+        missing &= ~0xc0u;
+    }
+    while(missing) {
+        int r=__builtin_ctz(missing);
+        missing &= missing-1;
+        put(e,LDR_X(r,28,slot_of(r)));
+    }
+    put(e,insn);
+    e->dirty |= writes;
+    e->resident |= reads|writes;
+    return 1;
+}
+
 /* ---- instruction groups ---- */
 
 static void translate_copy(Emit *e, uint32_t insn) {
@@ -754,6 +818,20 @@ static void put_return(Emit *e) {
 
 /* Ends the block (returns 1), or 0 for a conditional branch the block goes on past. */
 static int translate_branch(Emit *e, uint32_t insn, uint64_t pc) {
+    /* Fuse an in-block conditional back edge. The ordinary chain path
+       branches to cold code, polls, then jumps to the start. Keep that
+       poll inline and give the host one direct conditional loop branch.
+       A pending request returns the unexecuted branch PC to dispatch. */
+    if ((e->passes & OPT_LOOP) && !e->no_ijc && !e->m->trace &&
+        (insn & 0xff000010u)==0x54000000u && (insn & 15)<14 &&
+        pc + (uint64_t)(sext((insn>>5)&0x7ffff,19)*4) == e->block_va) {
+        put(e,0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 15);
+        put(e,0x35000000u | 15);
+        put_ool(e,(Ool){.kind=OOL_POLL,.pc=pc});
+        put(e,0x54000000u | ((0u-e->n)&0x7ffffu)<<5 | (insn&15));
+        put_branch_exit(e,pc+4,1);
+        return 1;
+    }
     if ((insn & 0x7c000000) == 0x14000000) { /* B, BL */
         uint64_t target = pc + (sext(insn & 0x3ffffff, 26) << 2);
         if (insn >> 31) {
@@ -1141,7 +1219,8 @@ static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc, int from_exc
         put(e, 0xd1000000u | HV_TLB_ADJ << 10 | U << 5 | U); /* sub U, U, #ADJ */
         put(e, 0x92400000u | (64u - HV_TLB_PAGE_BITS) << 16 | (63u - HV_TLB_PAGE_BITS + k) << 10 | U << 5 | U);
     } else {
-        if (op.bytes > HV_TLB_ADJ + 1) put_add_imm(e, U, U, op.bytes - 1 - HV_TLB_ADJ);
+        if ((e->passes & OPT_EXACT) || op.bytes > HV_TLB_ADJ + 1)
+            put_add_imm(e,U,U,(int64_t)op.bytes-1-HV_TLB_ADJ);
         put(e, UBFM_X(U, U, HV_TLB_PAGE_BITS, 63));
     }
     put(e, CBNZ_X(U));
@@ -1154,7 +1233,7 @@ static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc, int from_exc
     put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .nrestore = 3, .restore = {A, T, U},
                      /* The exact recheck for a page's last 15 bytes costs 6 words in every access's slow path; without it
                         (HV_RECHECK=0, the default) such an access takes the refill, which sends it to the helper. */
-                     .recheck = hv_knob[HV_K_RECHECK] && !host_align && op.bytes <= HV_TLB_ADJ + 1, .addr = (uint8_t)addr,
+                     .recheck = !(e->passes & OPT_EXACT) && hv_knob[HV_K_RECHECK] && !host_align && op.bytes <= HV_TLB_ADJ + 1, .addr = (uint8_t)addr,
                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
                      .tag_off = tlb + (op.store ? 8 : 0), .retry = retry, .rflags = rflags});
     slow = e->nool - 1;
@@ -1664,6 +1743,10 @@ static int is_fp_insn(uint32_t insn) {
 /* Returns 1 if the instruction ends the block. */
 static int translate_one(Emit *e, uint32_t insn, uint64_t pc) {
     HvInsnKind kind = hv_classify(insn);
+    if ((e->passes & OPT_REGISTER) && kind==HV_INSN_COPY &&
+        (!(e->flags & HV_BLOCK_FPOFF) || !is_fp_insn(insn)) &&
+        copy_in_registers(e,insn)) return 0;
+    if (e->resident) commit_registers(e);
     if ((e->flags & HV_BLOCK_FPOFF) && kind != HV_INSN_UNDEFINED && is_fp_insn(insn)) {
         put_helper(e, pc, insn, HV_OP_FPTRAP);
         return 1;
@@ -1870,6 +1953,10 @@ static void emit_ool(Emit *e) {
             plink(e, retry, 1, o->retry, 0);
         }
         uint32_t site_at = link_site(e, o->at);
+        if(o->kind==OOL_POLL) {
+            put_exit(e,o->pc);
+            continue;
+        }
         if (o->recheck) { /* the fast check refuses a page's last 15 bytes: check exactly, and go back if it fits */
             put(e, LDR_X(o->u, o->t, o->tag_off));
             put(e, SUB_X(o->u, o->addr, o->u));
@@ -2032,10 +2119,104 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
             e->u_prev = e->u_live = 0;
             if (translate_one(e, code[i], va + 4ull * i)) return -1; /* cannot happen: groups hold no block ends */
         }
+        if(e->resident) commit_registers(e);
         put(e, B_OP);
         patch_branch(&e->w[e->n - 1], (int64_t)e->after[end] - (e->n - 1));
     }
     return 0;
+}
+
+/* Lower a straight-line run of ordinary memory operations into a single
+   guarded region. No guest state is modified until the complete span has
+   passed the mapping checks. The existing per-instruction translation is
+   kept as the miss path, including MMIO, code invalidation and exceptions.
+   x15 remains the translated host base throughout the region. */
+enum { BURST_LIMIT=16 };
+static void burst_address(Emit *e, int rn, int offset) {
+    if (rn==31 && !offset) put(e, ADD_SP_TO(6));
+    else put_add_imm(e,6,rn,offset);
+}
+
+static void burst_guard(Emit *e, int table, int write, int adjustment, uint32_t id) {
+    uint32_t off=put_tlb_slot(e,7,6,table);
+    put(e,LDR_X(15,7,off+(write?8:0)));
+    put(e,SUB_X(15,6,15));
+    if (adjustment) put_add_imm(e,15,15,adjustment);
+    put(e,UBFM_X(15,15,HV_TLB_PAGE_BITS,63));
+    put(e,CBNZ_X(15));
+    put_ool(e,(Ool){.kind=OOL_GROUP,.pc=id});
+    put(e,LDR_X(15,7,off+24));
+}
+
+static unsigned translate_burst(Emit *e,const uint32_t *code,uint32_t left) {
+    if (left < 3 || e->ngrp==MAX_GROUPS || e->slow_mem || e->m->trace ||
+        e->n+128>=MAX_WORDS || e->nool+4>=MAX_OOL ||
+        hv_classify(code[0])!=HV_INSN_MEMORY || hv_classify(code[1])!=HV_INSN_MEMORY) return 0;
+    HvMemOp ops[BURST_LIMIT];
+    int low=0,high=0,delta=0;
+    unsigned count=0;
+    for (unsigned j=0; j<left && j<BURST_LIMIT; ++j) {
+        uint64_t pc=e->cur_pc+4ull*j;
+        if (j && (pc==e->m->stop_pc || pc==e->m->stop_pc2)) break;
+        if (hv_classify(code[j])!=HV_INSN_MEMORY) break;
+        HvMemOp *op=&ops[j];
+        if (hv_mem_decode(code[j],op) || !group_op(op) ||
+            (op->vec && (e->flags & HV_BLOCK_FPOFF)) ||
+            (j && (ops[0].rn!=op->rn || ops[0].store!=op->store))) break;
+        int aliases=!op->vec && op->rn!=31 &&
+            (op->rn==op->rt || (op->kind==HV_MEM_PAIR && op->rn==op->rt2));
+        /* A pre/post update changes x15 along with the translated host
+           instruction. Commit the accumulated guest writeback once. */
+        if (aliases && (delta || op->mode!=HV_ADDR_OFFSET)) break;
+        int off=delta+(op->mode==HV_ADDR_POST?0:(int)op->imm);
+        int lo=!j || off<low?off:low;
+        int hi=!j || off+(int)op->bytes>high?off+(int)op->bytes:high;
+        if (hi-lo>4096) break;
+        low=lo; high=hi; count++;
+        if (op->mode!=HV_ADDR_OFFSET) delta+=(int)op->imm;
+        if (aliases && op->load) break;
+    }
+    if (count<3 || (high-low>512 && count<5)) return 0;
+    commit_registers(e);
+    unsigned id=e->ngrp++;
+    e->grp[id]=(Group){.first=e->cur_i,.last=e->cur_i+count-1,
+                      .end=e->cur_i+count-1,.live=1};
+    int base=ops[0].rn;
+    int table=!(e->flags & HV_BLOCK_EL1)?0:(e->flags & HV_BLOCK_PAN)?2:1;
+    burst_address(e,base,low);
+    if (high-low<=512) {
+        /* Require one page for dense streams. Recheck the exact byte
+           extent, including accesses which end on a page boundary. */
+        burst_guard(e,table,ops[0].store,high-low-1-HV_TLB_ADJ,id);
+    } else {
+        /* A span of at most one page can touch only two pages. Require
+           permissions at both endpoints AND the same host displacement.
+           Discontiguous mappings transparently use the scalar path. */
+        burst_guard(e,table,ops[0].store,-HV_TLB_ADJ,id);
+        put(e,STR_X(15,28,HV_CPU_GADDEND));
+        burst_address(e,base,high-1);
+        burst_guard(e,table,ops[0].store,-HV_TLB_ADJ,id);
+        put(e,LDR_X(6,28,HV_CPU_GADDEND));
+        put(e,0xca000000u | 15<<16 | 6<<5 | 6); /* eor x6,x6,x15 */
+        put(e,CBNZ_X(6));
+        put_ool(e,(Ool){.kind=OOL_GROUP,.pc=id});
+    }
+    put(e,base==31 ? ADD_EXT(15,31,15,3,0) : ADD_LSL(15,base,15,0));
+    for(unsigned j=0;j<count;j++){
+        HvMemOp *op=&ops[j];
+        uint32_t word=(code[j] & ~(31u<<5)) | (15u<<5);
+        int a=!op->vec && is_stolen(op->rt);
+        int b=!op->vec && op->kind==HV_MEM_PAIR && is_stolen(op->rt2);
+        if(a) word=(word&~31u)|6u;
+        if(b) word=(word&~(31u<<10))|(7u<<10);
+        if(a && op->store) put(e,LDR_X(6,28,slot_of(op->rt)));
+        if(b && op->store) put(e,LDR_X(7,28,slot_of(op->rt2)));
+        put(e,word);
+        if(a && op->load) put(e,STR_X(6,28,slot_of(op->rt)));
+        if(b && op->load) put(e,STR_X(7,28,slot_of(op->rt2)));
+    }
+    if(delta) put_add_imm(e,base,base,delta);
+    return count;
 }
 
 static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail, int nogroup);
@@ -2044,6 +2225,7 @@ int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t a
     /* HV_GROUPS=1: group accesses (off by default: measured no faster, and the
        plain copies make the code about 15% bigger, so the JIT region fills sooner). */
     if (hv_knob[HV_K_GROUPS] && translate_emit(m, b, code, avail, 0) == 0) return 0;
+    if ((translation_passes() & OPT_BURST) && translate_emit(m,b,code,avail,2)==0) return 0;
     return translate_emit(m, b, code, avail, 1);
 }
 
@@ -2055,6 +2237,9 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->flat = hv_knob[HV_K_TEST2];
     e->overflow = 0;
     e->flags = b->flags;
+    e->passes = translation_passes();
+    e->resident=e->dirty=0;
+    e->block_va=b->va;
     e->slow_mem = m->slow_mem;
     e->page = b->va & ~((1ull << HV_TLB_PAGE_BITS) - 1);
     e->no_ijc = !m->chain;
@@ -2075,6 +2260,18 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         e->cur_i = i;
         e->u_prev = e->u_live, e->u_live = 0;
         uint32_t n0 = e->n;
+        if (nogroup==2) {
+            unsigned run=translate_burst(e,code+i,max-i);
+            if(run) {
+                if(m->stats_interval) {
+                    m->stats.kind_insns[HV_INSN_MEMORY & 15]+=run;
+                    m->stats.kind_words[HV_INSN_MEMORY & 15]+=e->n-n0;
+                }
+                i+=run;
+                e->after[i-1]=e->n;
+                continue;
+            }
+        }
         ended = translate_one(e, code[i], pc);
         if (m->stats_interval) {
             HvInsnKind k = hv_classify(code[i]);
@@ -2085,10 +2282,11 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         i++;
         if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->other_n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL || e->nrel + 256 > MAX_RELS) break;
     }
+    if(e->resident) commit_registers(e);
     if (!ended) put_branch_exit(e, b->va + 4ull * i, 1);
     b->ninsns = i;
     uint32_t inline_words = e->n;
-    if (!e->nogroup && e->ngrp && emit_group_copies(e, code, b->va, i) != 0) return -1;
+    if (e->ngrp && emit_group_copies(e, code, b->va, i) != 0) return -1;
     cold_on(e);
     emit_ool(e);
     if (m->stats_interval) {

@@ -10,10 +10,13 @@ DECLARE_PROGRAM(bench_calls);
 DECLARE_PROGRAM(bench_mem);
 DECLARE_PROGRAM(bench_dispatch);
 DECLARE_PROGRAM(bench_loop);
+DECLARE_PROGRAM(bench_stencil);
+DECLARE_PROGRAM(bench_stream);
 extern const char bench_programs_begin[], bench_programs_finish[];
 
 static const TestProgram programs[] = {
     TEST_PROGRAM(bench_calls), TEST_PROGRAM(bench_mem), TEST_PROGRAM(bench_dispatch), TEST_PROGRAM(bench_loop),
+    TEST_PROGRAM(bench_stencil), TEST_PROGRAM(bench_stream),
 };
 
 /* EL0, so the indirect-branch cache takes these low (user) addresses. */

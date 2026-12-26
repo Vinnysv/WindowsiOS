@@ -36,7 +36,7 @@ for suite in classify operand jit mem mmu exc; do
     timeout 25 "${run[@]}" "$b/$suite" > "$b/$suite.txt" || { tail -60 "$b/$suite.txt";exit 1; }
     tail -2 "$b/$suite.txt"
 done
-for shape in 00 01 10 11; do
-    echo "== groups,superblocks $shape"
-    HV_GROUPS=${shape:0:1} HV_SUPERBLOCKS=${shape:1:1} timeout 30 "${run[@]}" "$b/bench"
+for mask in ${PASSES:-0 15 15 0}; do
+    echo "== passes $mask"
+    HV_TRANSLATION_PASSES=$mask timeout 30 "${run[@]}" "$b/bench"
 done

@@ -81,5 +81,65 @@ PROGRAM bench_loop
     b.ne 1b
 END bench_loop
 
+// A rolling stencil over a 16 KiB scratch buffer. A window of 2377 bytes
+// exercises dense and two-page reuse. Every byte read is initialized.
+PROGRAM bench_stencil
+    sub x10, sp, #16384
+    mov x9, #1024
+    mov x2, x10
+1:  stp x9, x2, [x2]
+    add x2, x2, #16
+    subs x9, x9, #1
+    b.ne 1b
+    mov x0, #0
+    mov x9, #20
+2:  mov x13, x10
+    mov x12, #13000
+3:  ldrb w14, [x13, #2443]
+    ldrb w15, [x13, #67]
+    ldrb w16, [x13, #1321]
+    ldrb w17, [x13, #1189]
+    ldrb w1, [x13, #1256]
+    ldrb w3, [x13, #1254]
+    add w14, w14, w15
+    add w15, w16, w17
+    add w3, w1, w3
+    add w14, w14, w15
+    add w0, w0, w14
+    add w0, w0, w3
+    add x13, x13, #1
+    subs x12, x12, #1
+    b.ne 3b
+    subs x9, x9, #1
+    b.ne 2b
+END bench_stencil
+
+// Fixed-length SIMD copy streams, comparable to the main body of memcpy.
+PROGRAM bench_stream
+    sub x1, sp, #16384
+    mov x3, #512
+1:  stp q4, q5, [x1], #32
+    subs x3, x3, #1
+    b.ne 1b
+    mov x2, #256
+2:  sub x1, sp, #16384
+    mov x3, sp
+    mov x4, #128
+3:  ldp q0, q1, [x1], #32
+    ldp q2, q3, [x1], #32
+    ldp q4, q5, [x1], #32
+    ldp q6, q7, [x1], #32
+    stp q0, q1, [x3], #32
+    stp q2, q3, [x3], #32
+    stp q4, q5, [x3], #32
+    stp q6, q7, [x3], #32
+    subs x4, x4, #1
+    b.ne 3b
+    subs x2, x2, #1
+    b.ne 2b
+    ldr x0, [sp]
+    ldr x5, [x3, #-8]
+END bench_stream
+
     .p2align 14 /* whole pages, or the TLB will not map the last one */
 _bench_programs_finish:

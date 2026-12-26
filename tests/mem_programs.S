@@ -406,6 +406,43 @@ PROGRAM groups
     ldr x12, [x12, #-8]
 END groups
 
+// Short fused runs. Warm one and then both sides of a 4 KiB boundary.
+// Exercise the three normally borrowed registers and a base killed at the end.
+PROGRAM bursts
+    mov x1, x0
+    add x3, x0, #4096
+    ldr x2, [x0]
+    ldr x4, [x3]
+    add x1, x1, #3064
+    mov x6, x2
+    eor x7, x6, x4
+    movk x7, #0x5132, lsl #16
+    add x15, x6, x7
+    eor x6, x15, x7
+    stp x6, x7, [x1], #16
+    str x15, [x1], #8
+    stp x28, x6, [x1], #16
+    str q2, [x1], #16
+    sub x1, x1, #56
+    ldp x6, x7, [x1], #16
+    ldr x15, [x1], #8
+    ldp x28, x12, [x1], #16
+    ldr q3, [x1], #16
+    ldrb w6, [x1, #1100]
+    ldrb w7, [x1, #78]
+    ldrb w15, [x1, #2345]
+    ldrb w5, [x1, #712]
+    ldrb w9, [x1, #1800]
+    ldrb w1, [x1, #2]
+    // A dense window crossing a page takes the scalar path.
+    sub x11, x3, #16
+    ldr x20, [x11]
+    ldr x21, [x11, #8]
+    ldr x22, [x11, #16]
+    ldr x23, [x11, #24]
+    ldr x24, [x11, #32]
+END bursts
+
 PROGRAM mmio
     str w1, [x0]
     ldr w2, [x0, #4]
