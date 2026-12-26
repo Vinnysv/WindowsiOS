@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['tools/bench/**', '.github/workflows/bench.yml']
+    paths: ['tools/bench/**', 'tools/graphics/**', '.github/workflows/bench.yml']
 permissions:
   contents: read
 concurrency:
@@ -34,12 +34,15 @@ jobs:
           if ($LASTEXITCODE) { throw 'Java compilation failed' }
           (Get-FileHash build/bench/QuickBench.exe).Hash | Set-Content build/bench/SHA256.txt
           (Get-FileHash build/bench/TouchBench.exe).Hash | Set-Content build/bench/Touch-SHA256.txt
+          (Get-FileHash build/bench/GraphicsBench.exe).Hash | Set-Content build/bench/Graphics-SHA256.txt
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: Guest-bench-${{ github.run_number }}
           path: |
             build/bench/QuickBench.exe
             build/bench/TouchBench.exe
+            build/bench/GraphicsBench.exe
+            build/bench/Graphics-SHA256.txt
             build/bench/WorldLoad.class
             build/bench/Touch-SHA256.txt
             build/bench/*.cmd

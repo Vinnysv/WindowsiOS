@@ -24,6 +24,9 @@ with (out / "assets.inc").open("w") as header:
     for i in range(0, len(blob), 32):
         print(",".join(map(str, blob[i:i+32])) + ",", file=header)
 
+import sys
+graphics=root.parent/"graphics"
+subprocess.run([sys.executable, graphics/"shaders.py", "windows"],check=True)
 for target in (["x86_64", "aarch64"] if options.host else ["aarch64"]):
     exe = out / ("QuickBench.exe" if target == "aarch64" else "HostTest.exe")
     compiler = options.bin / (target + "-w64-mingw32-clang++.exe")
@@ -40,3 +43,11 @@ for target in (["x86_64", "aarch64"] if options.host else ["aarch64"]):
                     "-Wl,--no-insert-timestamp", "-mwindows", "-municode", root / "touch.cpp",
                     "-o", ui, "-lgdi32"], check=True)
     print(ui, ui.stat().st_size)
+    gpu=out/("GraphicsBench.exe" if target=="aarch64" else "GraphicsHost.exe")
+    subprocess.run([compiler, "-std=c++17", "-O2", "-static", "-Wall", "-Wextra",
+                    "-Werror","-Wl,--no-insert-timestamp","-mwindows","-municode","-D_UNICODE",
+                    "-I",out, graphics/"windows.cpp","-o",gpu,"-ld3d11","-ldxgi","-ld2d1",
+                    "-ldwrite","-ldwmapi","-lcomctl32","-lgdi32","-lwinhttp","-lshell32","-lole32","-luuid"],check=True)
+    buf=gpu.read_bytes()
+    assert struct.unpack_from("<H",buf,struct.unpack_from("<I",buf,60)[0]+4)[0]==machine
+    print(gpu,gpu.stat().st_size)
