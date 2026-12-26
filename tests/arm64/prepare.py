@@ -52,16 +52,20 @@ i=bench.rindex(".p2align 14")
 PROGRAM terrain
     bl bench_terrain
 END terrain
+PROGRAM win_terrain
+    bl bench_windows
+END win_terrain
+#include "../../tests/arm64/windows-terrain.inc"
 """+text+"\n.text\n"+bench[i:])
 test=Path("tests/test_bench.c").read_text()
-test=test.replace('DECLARE_PROGRAM(bench_calls);','DECLARE_PROGRAM(terrain);\nDECLARE_PROGRAM(bench_calls);')
-test=test.replace('TEST_PROGRAM(bench_loop),','TEST_PROGRAM(bench_loop), TEST_PROGRAM(terrain),')
+test=test.replace('DECLARE_PROGRAM(bench_calls);','DECLARE_PROGRAM(terrain);\nDECLARE_PROGRAM(win_terrain);\nDECLARE_PROGRAM(bench_calls);')
+test=test.replace('TEST_PROGRAM(bench_loop),','TEST_PROGRAM(bench_loop), TEST_PROGRAM(terrain), TEST_PROGRAM(win_terrain),')
 test=test.replace('m.chain = 1;', '''m.chain = 1;
     if(getenv("HV_GROUPS"))hv_knob[HV_K_GROUPS]=atoi(getenv("HV_GROUPS"));
     if(getenv("HV_SUPERBLOCKS"))hv_knob[HV_K_SUPERBLOCKS]=atoi(getenv("HV_SUPERBLOCKS"));''')
-test=test.replace('failed += bad;', '''if (!strcmp(p->name,"terrain")) {
-            if (jit.x[0] != native.x[0]) return 1;
-            printf("terrain checksum %llu, JIT bytes %zu\\n",(unsigned long long)jit.x[0],m.jit.used*4);
+test=test.replace('failed += bad;', '''if (strstr(p->name,"terrain")) {
+            if (jit.x[0] != native.x[0] || jit.x[0]!=2321190) return 1;
+            printf("terrain checksum %llu\\n",(unsigned long long)jit.x[0]);
         }
         failed += bad;''')
 (out/"test_bench.c").write_text(test)
