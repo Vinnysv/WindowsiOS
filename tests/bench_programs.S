@@ -141,5 +141,31 @@ PROGRAM bench_stream
     ldr x5, [x3, #-8]
 END bench_stream
 
+// Full 32 MiB working sets. x0 points to a 64-byte-stride shuffled cycle,
+// and x1 to a distinct output buffer. The C test checks the entire copy.
+PROGRAM bench_chase
+    mov w2, #0
+    movz w3, #8, lsl #16
+1:  ldr w2, [x0, w2, uxtw #2]
+    subs w3, w3, #1
+    b.ne 1b
+    mov w5, w2
+END bench_chase
+
+PROGRAM bench_copy
+    movz w3, #4, lsl #16
+1:  ldp q0, q1, [x0], #32
+    ldp q2, q3, [x0], #32
+    ldp q4, q5, [x0], #32
+    ldp q6, q7, [x0], #32
+    stp q0, q1, [x1], #32
+    stp q2, q3, [x1], #32
+    stp q4, q5, [x1], #32
+    stp q6, q7, [x1], #32
+    subs w3, w3, #1
+    b.ne 1b
+    ldr x5, [x1, #-8]
+END bench_copy
+
     .p2align 14 /* whole pages, or the TLB will not map the last one */
 _bench_programs_finish:

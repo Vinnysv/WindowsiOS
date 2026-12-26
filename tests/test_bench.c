@@ -12,11 +12,14 @@ DECLARE_PROGRAM(bench_dispatch);
 DECLARE_PROGRAM(bench_loop);
 DECLARE_PROGRAM(bench_stencil);
 DECLARE_PROGRAM(bench_stream);
+DECLARE_PROGRAM(bench_chase);
+DECLARE_PROGRAM(bench_copy);
 extern const char bench_programs_begin[], bench_programs_finish[];
 
 static const TestProgram programs[] = {
     TEST_PROGRAM(bench_calls), TEST_PROGRAM(bench_mem), TEST_PROGRAM(bench_dispatch), TEST_PROGRAM(bench_loop),
     TEST_PROGRAM(bench_stencil), TEST_PROGRAM(bench_stream),
+    TEST_PROGRAM(bench_chase), TEST_PROGRAM(bench_copy),
 };
 
 /* EL0, so the indirect-branch cache takes these low (user) addresses. */
@@ -41,20 +44,41 @@ int main(void) {
     uint8_t *stack = aligned_alloc(16384, 65536);
     hv_machine_add_ram(&m, (uint64_t)(uintptr_t)stack, 65536, stack, 0);
     uint64_t sp = (uint64_t)(uintptr_t)stack + 32768;
+    enum { bytes=32*1024*1024, lines=bytes/64 };
+    uint32_t *links=aligned_alloc(16384,2*bytes), *order=malloc(lines*sizeof(*order));
+    if(!links || !order)return 1;
+    uint32_t *dest=links+bytes/sizeof(*links), r=123;
+    memset(links,37,bytes);
+    for(unsigned i=0;i<lines;i++) {
+        order[i]=i;
+        r^=r<<13; r^=r>>17; r^=r<<5;
+        unsigned at=r%(i+1);
+        order[i]=order[at]; order[at]=i;
+    }
+    for(unsigned i=0;i<lines;i++)links[order[i]*16]=order[(i+1)%lines]*16;
+    free(order);
+    hv_machine_add_ram(&m,(uint64_t)(uintptr_t)links,2*bytes,links,0);
     int failed = 0;
     for (size_t i = 0; i < sizeof programs / sizeof programs[0]; i++) {
         const TestProgram *p = &programs[i];
         static HvCpu init, native, jit;
         memset(&init, 0, sizeof init);
         seed_cpu(&init, i + 1, sp);
+        int copy=!strcmp(p->name,"bench_copy");
+        if(copy || !strcmp(p->name,"bench_chase")){
+            init.x[0]=(uint64_t)(uintptr_t)links;
+            init.x[1]=(uint64_t)(uintptr_t)dest;
+        }
         double tn = 1e9, tj = 1e9;
         uint64_t entries = 0, slow = 0;
         for (int k = 0; k < 5; k++) {
+            if(copy)memset(dest,0,bytes);
             memset(stack, 0x35, 65536);
             double t0 = now_ms();
             native = init;
             hv_native_run(&native, p->native);
             double t1 = now_ms();
+            if(copy)memset(dest,0,bytes);
             memset(stack, 0x35, 65536);
             uint64_t b0 = m.stats.blocks, s0 = m.stats.helper[HV_OP_MEM];
             double tj0 = now_ms();
@@ -62,6 +86,7 @@ int main(void) {
             entries = m.stats.blocks - b0;
             slow = m.stats.helper[HV_OP_MEM] - s0;
             double t2 = now_ms();
+            if(copy && memcmp(links,dest,bytes)) {puts("Copy mismatch");return 1;}
             if (t1 - t0 < tn) tn = t1 - t0;
             if (k && t2 - tj0 < tj) tj = t2 - tj0; /* the first JIT run includes translation */
         }
