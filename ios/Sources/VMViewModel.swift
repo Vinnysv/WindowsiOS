@@ -313,6 +313,11 @@ final class VMViewModel: ObservableObject {
             didAutoLaunchAttempt = true
             #if WINDOWSIOS_ON_DEVICE
             if localVirtualDisplay && UserDefaults.standard.bool(forKey: "windows.experimental3D") &&
+                !isDisplayTrial && !UserDefaults.standard.bool(forKey: "windows.offered3DTrial") {
+                localMachineStatus = "Choose Test 3D on a Copy to check graphics without writing to the current disk."
+                return
+            }
+            if localVirtualDisplay && UserDefaults.standard.bool(forKey: "windows.experimental3D") &&
                 UserDefaults.standard.string(forKey: "windows.interrupted3D") == selectedLocalMachineID {
                 localMachineStatus = "The previous 3D session ended unexpectedly. Turn off VirtIO Display for a firmware boot, or tap Start Windows to retry."
                 return
@@ -346,6 +351,24 @@ final class VMViewModel: ObservableObject {
         localVirtualDisplay = enabled
     }
 
+    var isDisplayTrial: Bool {
+        UserDefaults.standard.string(forKey: "windows.displayTrial") == selectedLocalMachineID
+    }
+
+    func startDisplayTrial() {
+        guard canManageLocalMachines, !localMachineNeedsRelaunch, !isDisplayTrial,
+              localVirtualDisplay, WinIOSBridge.shared.isJITLive else { return }
+        do {
+            let machine = try LocalMachineLibrary.create("3D Test", duplicating: selectedLocalMachineID,
+                                                         cloneOnly: true)
+            UserDefaults.standard.set(machine.id, forKey: "windows.displayTrial")
+            selectLocalMachine(machine.id)
+            startOrRetry()
+        } catch {
+            localMachineStatus = "Could not create a test copy. The original machine has not started."
+        }
+    }
+
     func didRestoreLocalMachine() {
         if startedLocalMachineID != nil { startedLocalMachineID = "" }
         didAutoLaunchAttempt = true
@@ -376,6 +399,9 @@ final class VMViewModel: ObservableObject {
         guard canManageLocalMachines, !localMachineNeedsRelaunch else { return }
         guard WinIOSBridge.shared.hasProvisionedMachine() else { return }
         guard recordLocalBoot() else { return }
+        if localVirtualDisplay && UserDefaults.standard.bool(forKey: "windows.experimental3D") {
+            UserDefaults.standard.set(true, forKey: "windows.offered3DTrial")
+        }
         #endif
         didAutoLaunchAttempt = true
         WinIOSBridge.shared.prepareAndStart(with: nil)

@@ -11,6 +11,7 @@ struct WindowsGuestView: View {
     @AppStorage("windows.experimental3D") private var experimental3D = false
     @State private var display3D = Display3DStatus()
     @State private var showing3DStatus = false
+    @State private var confirmWindowTest = false
     @State private var showingControllerProfiles = false
     @State private var showingPerformance = false
     @State private var benchmarkError: String?
@@ -187,6 +188,12 @@ struct WindowsGuestView: View {
         } message: {
             Text(display3D.message)
         }
+        .alert("Check Windows display and input?", isPresented: $confirmWindowTest) {
+            Button("Run Check", action: runWindowTest)
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Two PowerShell commands save the monitor layout in Shared Files and open a green test window. Tap inside to turn it magenta. The app checks the center pixel for those colors for up to a minute and saves only pass indicators. Leave the keyboard alone during setup.")
+        }
         .alert("Display Driver Setup", isPresented: Binding(
             get: { displayDriverSetupError != nil },
             set: { if !$0 { displayDriverSetupError = nil } }
@@ -334,10 +341,21 @@ struct WindowsGuestView: View {
             if wants3D {
                 if display3D.renderer > 0 {
                     Menu("Windows Displays", systemImage: "rectangle.on.rectangle") {
+                        if vm.isDisplayTrial {
+                            Button("Check Window and Touch") { confirmWindowTest = true }
+                        }
+                        Button("Move Active Window Left") {
+                            WinIOSBridge.shared.sendKeyCombo(withModifiers: [0xe3, 0xe1], key: 0x50)
+                        }
+                        Button("Move Active Window Right") {
+                            WinIOSBridge.shared.sendKeyCombo(withModifiers: [0xe3, 0xe1], key: 0x4f)
+                        }
                         Button("Display Settings") { sendDisplayCommand("ms-settings:display") }
-                        Button("PC Screen Only") { sendDisplayCommand("DisplaySwitch.exe /internal") }
-                        Button("Second Screen Only") { sendDisplayCommand("DisplaySwitch.exe /external") }
-                        Button("Duplicate Displays") { sendDisplayCommand("DisplaySwitch.exe /clone") }
+                        if vm.isDisplayTrial {
+                            Button("PC Screen Only") { sendDisplayCommand("DisplaySwitch.exe /internal") }
+                            Button("Second Screen Only") { sendDisplayCommand("DisplaySwitch.exe /external") }
+                            Button("Duplicate Displays") { sendDisplayCommand("DisplaySwitch.exe /clone") }
+                        }
                     }
                     .disabled(!vm.usbKeyboardReady || displayCommandTask != nil)
                 }
@@ -501,7 +519,34 @@ struct WindowsGuestView: View {
         }
     }
 
-    private func performGuestCommand(_ command: String, asAdministrator: Bool = false) async throws {
+    private func runWindowTest() {
+        guard displayCommandTask == nil, vm.isDisplayTrial else { return }
+        let name = "Screen-" + String(UUID().uuidString.prefix(8)).lowercased() + ".txt"
+        let path = URL.documentsDirectory.appending(path: "Shared/" + name)
+        let inspect = #"powershell -NoProfile "Add-Type -AssemblyName System.Windows.Forms;$s=[Windows.Forms.Screen]::AllScreens;iwr http://10.0.2.4/\#(name) -UseBasicParsing -Method Put -Body (($s|%{[int]$_.Primary,$_.Bounds})-join ',')""#
+        let display = #"powershell -NoProfile "Add-Type -AssemblyName System.Windows.Forms;$f=New-Object Windows.Forms.Form;$f.Text='Tap here';$f.StartPosition=1;$f.TopMost=1;$f.BackColor='Lime';$f.Add_Click({$f.BackColor='Magenta'});$f.ShowDialog()""#
+        guestCommandStatus = "Reading Windows screen layout…"
+        displayCommandTask = Task { @MainActor in
+            defer { displayCommandTask = nil }
+            do {
+                try await performGuestCommand(inspect, diagnostic: true)
+                for _ in 0..<100 {
+                    if FileManager.default.fileExists(atPath: path.path) { break }
+                    try await Task.sleep(for: .milliseconds(200))
+                }
+                guard FileManager.default.fileExists(atPath: path.path) else {
+                    displayDriverSetupError = "No screen layout received. Make sure Windows is at the desktop before running the check."
+                    return
+                }
+                guestCommandStatus = "Opening the green window…"
+                hv3_start_color_test()
+                try await performGuestCommand(display, diagnostic: true)
+            } catch { return }
+        }
+    }
+
+    private func performGuestCommand(_ command: String, asAdministrator: Bool = false,
+                                     diagnostic: Bool = false) async throws {
         vm.systemKeyboardVisible = false
         // Let the session menu dismiss before opening the Windows Run dialog.
         try await Task.sleep(for: .milliseconds(400))
@@ -512,11 +557,29 @@ struct WindowsGuestView: View {
         guard bridge.isVMRunning else { throw CancellationError() }
         bridge.sendKeyCombo(withModifiers: [0xe0], key: 0x04) // Ctrl+A
         try await Task.sleep(for: .milliseconds(150))
+        var sent = bridge.usbEventsDelivered
         for character in command {
             guard bridge.isVMRunning, let (usage, shift) = MetalCanvasUIView.asciiToHID(character) else {
                 throw CancellationError()
             }
-            if shift {
+            if diagnostic {
+                // Send complete, ordered HID transitions. Limit the number
+                // of outstanding reports if Windows is busy starting up.
+                if shift { bridge.sendKeyHid(0xe1, down: true) }
+                bridge.sendKeyHid(usage, down: true)
+                bridge.sendKeyHid(usage, down: false)
+                if shift { bridge.sendKeyHid(0xe1, down: false) }
+                sent += shift ? 4 : 2
+                if sent > bridge.usbEventsDelivered + 48 {
+                    for _ in 0..<100 {
+                        if sent <= bridge.usbEventsDelivered + 12 { break }
+                        try await Task.sleep(for: .milliseconds(20))
+                    }
+                    guard sent <= bridge.usbEventsDelivered + 48 else { throw CancellationError() }
+                }
+                try await Task.sleep(for: .milliseconds(20))
+                continue
+            } else if shift {
                 bridge.sendKeyCombo(withModifiers: [0xe1], key: usage)
             } else {
                 bridge.tapKeyHid(usage)

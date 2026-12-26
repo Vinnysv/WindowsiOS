@@ -145,6 +145,12 @@ struct LocalHomeView: View {
             } else {
                 primaryButton("Start Windows", symbol: "play.fill", action: vm.startOrRetry)
                     .disabled(!vm.isJITLive || vm.localMachineNeedsRelaunch || vm.isWorkingOnLocalMachineLibrary)
+                if vm.localVirtualDisplay && experimental3D && !vm.isDisplayTrial {
+                    Button("Test 3D on a Copy", systemImage: "doc.on.doc", action: vm.startDisplayTrial)
+                        .disabled(!vm.isJITLive || vm.localMachineNeedsRelaunch || !vm.canManageLocalMachines)
+                    Text("Start a separate copy of the current disk and firmware. Shared Files stay shared. Switch back in Windows Machines after shutdown.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
                 if vm.localMachineNeedsRelaunch {
                     Text("Reopen Windows iOS to start with this machine and performance profile.")
                         .font(.footnote).foregroundStyle(.secondary)

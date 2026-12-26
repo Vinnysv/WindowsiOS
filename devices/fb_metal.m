@@ -42,6 +42,49 @@ static NSString *const kFbShaderSource =
      "    return float4(c.rgb, 1.0);\n"
      "}\n";
 #if TARGET_OS_IPHONE && HV_WDDM
+// Opt-in display check on a test VM. Keep only milestone bits, never
+// output screen pixels. A unique token rejects older GPU completions.
+static _Atomic uint64_t testStart;
+static _Atomic uint32_t testState;
+void hv3_start_color_test(void) {
+    atomic_store(&testStart,0);
+    atomic_store(&testState,1);
+    atomic_store(&testStart,(uint64_t)(CACurrentMediaTime()*1000000));
+}
+uint32_t hv3_color_test_state(void) { return atomic_load(&testState); }
+
+static void testWindow(id<MTLCommandBuffer> cb, id<MTLTexture> image, Hv3Frame frame) {
+    uint64_t token=atomic_load_explicit(&testStart, memory_order_acquire);
+    if (!token) return;
+    if ((uint64_t)(CACurrentMediaTime()*1000000)-token > 60000000) {
+        atomic_compare_exchange_strong(&testStart,&token,0);
+        return;
+    }
+    if (image.pixelFormat!=MTLPixelFormatBGRA8Unorm && image.pixelFormat!=MTLPixelFormatRGBA8Unorm &&
+        image.pixelFormat!=MTLPixelFormatBGRA8Unorm_sRGB && image.pixelFormat!=MTLPixelFormatRGBA8Unorm_sRGB)
+        return;
+    id<MTLBuffer> sample=[image.device newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    if (!sample || !sample.contents) return;
+    id<MTLBlitCommandEncoder> blit=[cb blitCommandEncoder];
+    if (!blit) return;
+    MTLOrigin origin=MTLOriginMake(frame.x+frame.width/2,frame.y+frame.height/2,0);
+    [blit copyFromTexture:image sourceSlice:0 sourceLevel:0 sourceOrigin:origin
+        sourceSize:MTLSizeMake(1,1,1) toBuffer:sample destinationOffset:0
+        destinationBytesPerRow:256 destinationBytesPerImage:256];
+    [blit endEncoding];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        if (completed.status!=MTLCommandBufferStatusCompleted || atomic_load(&testStart)!=token) return;
+        const uint8_t *p=sample.contents;
+        uint32_t state=atomic_fetch_or(&testState,2u);
+        if (p[0]<16 && p[1]>239 && p[2]<16) atomic_fetch_or(&testState,4u);
+        if ((state&4u) && p[0]>239 && p[1]<16 && p[2]>239) {
+            atomic_fetch_or(&testState,8u);
+            uint64_t expected=token;
+            atomic_compare_exchange_strong(&testStart,&expected,0);
+        }
+    }];
+}
+
 static NSString *const kDesktopShaderSource =
     @"vertex VOut fb3_vs(uint vid [[vertex_id]], constant float4 *rect [[buffer(0)]]) {\n"
      "    float2 p=float2(float(vid&1u),float(vid>>1));\n"
@@ -507,6 +550,9 @@ static NSString *const kDesktopShaderSource =
             }
         }
         [enc endEncoding];
+#if HV_WDDM
+        if (native) testWindow(cb,source,frame);
+#endif
         os_unfair_lock_lock(&lock);
         if (target != targetID ||
 #if HV_WDDM

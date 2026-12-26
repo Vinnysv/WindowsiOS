@@ -10,6 +10,8 @@ extern "C" {
 void hv3_force_firmware(int enabled);
 int hv3_firmware_forced(void);
 int hv3_has_frame(void);
+void hv3_start_color_test(void);
+uint32_t hv3_color_test_state(void);
 int hv3_display_size(uint32_t *w, uint32_t *h);
 
 #ifdef __OBJC__

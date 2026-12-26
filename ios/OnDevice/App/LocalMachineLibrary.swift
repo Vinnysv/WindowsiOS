@@ -33,13 +33,13 @@ enum LocalMachineLibrary {
             .map(machine).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     }
 
-    static func create(_ name: String, duplicating source: String? = nil) throws -> LocalMachine {
+    static func create(_ name: String, duplicating source: String? = nil, cloneOnly: Bool = false) throws -> LocalMachine {
         let id = UUID().uuidString
         let staging = root.appendingPathComponent(".new-\(id)", isDirectory: true)
         let files = FileManager.default
         try files.createDirectory(at: staging, withIntermediateDirectories: true)
         defer { try? files.removeItem(at: staging) }
-        if let source { try copyImage(from: diskFolder(source), to: staging) }
+        if let source { try copyImage(from: diskFolder(source), to: staging, cloneOnly: cloneOnly) }
         try Data(name.utf8).write(to: staging.appendingPathComponent(".name"), options: .atomic)
         try files.moveItem(at: staging, to: folder(id))
         if let source {

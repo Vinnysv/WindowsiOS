@@ -2,6 +2,7 @@
 #import "winios_bridge.h"
 #include "gpu_stats.h"
 #include "gpu3d.h"
+#include "gpu3d_display.h"
 
 #include "hvsparse.h"
 #include "share.h"
@@ -13,6 +14,7 @@
 
 #import <AVFoundation/AVFoundation.h>
 #import <GameController/GameController.h>
+#import <Metal/Metal.h>
 #import <UIKit/UIKit.h>
 #include <mach/mach.h>
 #include <mach/mach_time.h>
@@ -751,6 +753,20 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     NSProcessInfo *process = [NSProcessInfo processInfo];
     NSProcessInfoThermalState thermalState = process.thermalState;
     BOOL lowPowerMode = process.lowPowerModeEnabled;
+    task_vm_info_data_t memory = {0};
+    mach_msg_type_number_t memoryCount = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&memory, &memoryCount) != KERN_SUCCESS)
+        memory = (task_vm_info_data_t){0};
+    int threadCount = 0;
+    thread_act_array_t threads = NULL;
+    mach_msg_type_number_t nthreads = 0;
+    if (running && _wddmRequested && task_threads(mach_task_self(), &threads, &nthreads) == KERN_SUCCESS) {
+        threadCount = (int)nthreads;
+        for (mach_msg_type_number_t i=0; i<nthreads; ++i)
+            mach_port_deallocate(mach_task_self(), threads[i]);
+        vm_deallocate(mach_task_self(), (vm_address_t)threads, nthreads * sizeof(*threads));
+    }
+    uint64_t metalBytes = running && _wddmRequested ? [MTLCreateSystemDefaultDevice() currentAllocatedSize] : 0;
     NSString *txt = [NSString stringWithFormat:
         @"vm_running: %@\n"
         @"app_build: %@\n"
@@ -761,6 +777,13 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"cpus: %d\n"
         @"ram_mb: %llu\n"
         @"avail_mem_mb: %llu\n"
+        @"app_virtual_mb: %llu\n"
+        @"app_footprint_mb: %llu\n"
+        @"app_regions: %d\n"
+        @"app_threads: %d\n"
+        @"metal_alloc_mb: %llu\n"
+        @"display_trial: %d\n"
+        @"display_check: %u\n"
         @"jit_used_mb: %.1f\n"
         @"jit_cap_mb: %.0f\n"
         @"jit_full_flushes: %llu\n"
@@ -834,6 +857,14 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         _configuredCPUs,
         _configuredRamMB,
         [self availableMemoryMB],
+        (uint64_t)(memory.virtual_size >> 20),
+        (uint64_t)(memory.phys_footprint >> 20),
+        (int)memory.region_count,
+        threadCount,
+        metalBytes >> 20,
+        [[NSUserDefaults.standardUserDefaults stringForKey:@"windows.displayTrial"] isEqualToString:
+          [NSUserDefaults.standardUserDefaults stringForKey:@"windows.vm.machineID"]],
+        hv3_color_test_state(),
         (double)jitUsedBytes / (1024.0 * 1024.0),
         (double)jitCapBytes / (1024.0 * 1024.0),
         jitFullFlushes,
