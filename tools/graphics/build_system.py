@@ -1,4 +1,4 @@
-"""Compile the read-only Windows adapter probes for ARM64 and x64."""
+"""Compile Windows adapter probes and the opt-in VirtIO display preview."""
 from pathlib import Path
 import argparse, hashlib, struct, subprocess
 
@@ -20,3 +20,4 @@ def build(name,src,arch,libs):
     print(name,h)
 for arch,suffix in [('aarch64','ARM64'),('x86_64','x64')]:
     build('AdapterProbe-'+suffix,'adapter_probe.cpp',arch,['-ld3d11','-ldxgi','-ld3dcompiler_47','-luuid'])
+build('MonitorFit','monitor_fit.cpp','aarch64',[])
