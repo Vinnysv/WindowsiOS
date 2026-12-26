@@ -64,10 +64,18 @@ static NSString *performance_profile(void) {
     return [[NSUserDefaults standardUserDefaults] stringForKey:@"windows.vm.performanceProfile"] ?: @"balanced";
 }
 
+static unsigned guest_cpu_count(NSString *profile) {
+    if ([profile isEqualToString:@"cooler"]) return 2;
+    if ([profile isEqualToString:@"faster5"]) return 5;
+    if ([profile isEqualToString:@"faster6"]) return 6;
+    return 4;
+}
+
 static unsigned display_frame_limit(NSProcessInfoThermalState state, BOOL lowPowerMode) {
     NSString *profile = performance_profile();
     BOOL cooler = [profile isEqualToString:@"cooler"];
-    BOOL faster = [profile isEqualToString:@"faster"];
+    BOOL faster = [profile isEqualToString:@"faster"] || [profile isEqualToString:@"faster5"] ||
+                  [profile isEqualToString:@"faster6"];
     switch (state) {
         case NSProcessInfoThermalStateNominal: return lowPowerMode || cooler ? 30 : faster ? 60 : 45;
         case NSProcessInfoThermalStateFair: return lowPowerMode || cooler ? 30 : faster ? 45 : 35;
@@ -529,7 +537,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     BOOL virtualDisplay = [[NSUserDefaults standardUserDefaults] boolForKey:displayKey];
 
     _configuredRamMB = ramMB;
-    _configuredCPUs = [performance_profile() isEqualToString:@"cooler"] ? 2 : 4;
+    _configuredCPUs = guest_cpu_count(performance_profile());
     [self onPowerStateChanged:nil];
 
     HvWinVmConfig cfg = {

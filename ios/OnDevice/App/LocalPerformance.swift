@@ -2,16 +2,24 @@
 import SwiftUI
 
 enum LocalPerformanceProfile: String, CaseIterable, Identifiable {
-    case cooler, balanced, faster
+    case cooler, balanced, faster, faster5, faster6
     static let key = "windows.vm.performanceProfile"
 
     var id: String { rawValue }
-    var title: String { rawValue.capitalized }
+    var title: String {
+        switch self {
+        case .faster5: "Faster · 5 CPUs"
+        case .faster6: "Faster · 6 CPUs"
+        default: rawValue.capitalized
+        }
+    }
     var detail: String {
         switch self {
         case .cooler: "2 virtual CPUs, up to 30 frames per second"
         case .balanced: "4 virtual CPUs, up to 45 frames per second"
         case .faster: "4 virtual CPUs, up to 60 frames per second"
+        case .faster5: "Experimental. 5 virtual CPUs, up to 60 frames per second"
+        case .faster6: "Experimental. 6 virtual CPUs, up to 60 frames per second"
         }
     }
 
@@ -179,7 +187,7 @@ struct LocalPerformanceView: View {
         switch profile {
         case .cooler: "leaf"
         case .balanced: "speedometer"
-        case .faster: "bolt"
+        case .faster, .faster5, .faster6: "bolt"
         }
     }
 
