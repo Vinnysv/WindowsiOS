@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['tools/native/**', '.github/workflows/native.yml', 'tools/bench/bench.cpp']
+    paths: ['tools/native/**', 'tools/graphics/**', '.github/workflows/native.yml', 'tools/bench/bench.cpp']
 permissions:
   contents: read
 jobs:
@@ -18,10 +18,14 @@ jobs:
       - name: Cross-compile the same workloads for iPhone
         run: |
           python3 tools/native/generate.py
+          python3 tools/graphics/shaders.py metal
+          if xcrun --sdk iphoneos metal --version >/dev/null 2>&1; then
+            xcrun --sdk iphoneos metal -c build/reference/graphics.metal -o build/reference/graphics.air
+          fi
           mkdir -p build/reference/Payload/CPUReference.app
           binary=build/reference/Payload/CPUReference.app/CPUReference
           xcrun --sdk iphoneos clang++ -target arm64-apple-ios17.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
-            -std=c++17 -fobjc-arc -O2 -Ibuild/reference -framework UIKit -framework Foundation \
+            -std=c++17 -fobjc-arc -O2 -Ibuild/reference -framework UIKit -framework Foundation -framework Metal -framework QuartzCore \
             -Wl,-no_adhoc_codesign tools/native/app.mm -o "$binary"
           xcrun lipo "$binary" -verify_arch arm64
           python3 tools/native/pack.py
