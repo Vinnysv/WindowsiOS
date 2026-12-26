@@ -1,0 +1,36 @@
+name: Native iPhone CPU and RAM reference
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['tools/native/**', '.github/workflows/native.yml', 'tools/bench/bench.cpp']
+permissions:
+  contents: read
+jobs:
+  reference:
+    if: github.event.repository.private == false
+    runs-on: macos-26-intel
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cross-compile the same workloads for iPhone
+        run: |
+          python3 tools/native/generate.py
+          mkdir -p build/reference/Payload/CPUReference.app
+          binary=build/reference/Payload/CPUReference.app/CPUReference
+          xcrun --sdk iphoneos clang++ -target arm64-apple-ios17.0 -isysroot "$(xcrun --sdk iphoneos --show-sdk-path)" \
+            -std=c++17 -fobjc-arc -O2 -Ibuild/reference -framework UIKit -framework Foundation \
+            -Wl,-no_adhoc_codesign tools/native/app.mm -o "$binary"
+          xcrun lipo -verify_arch arm64 "$binary"
+          python3 tools/native/pack.py
+          unzip -tq build/reference/CPU-Reference.ipa
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: CPU-Reference-${{ github.run_number }}
+          path: |
+            build/reference/CPU-Reference.ipa
+            build/reference/SHA256.txt
+          if-no-files-found: error
+          retention-days: 1
