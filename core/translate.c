@@ -38,13 +38,18 @@ enum { OOL_EXIT, OOL_SLOW, OOL_SYS, OOL_MRS, OOL_GROUP, OOL_POLL };
 /* Independent code generation passes for paired regression runs. The mask
    is fixed for the lifetime of the process and sampled once per block. */
 enum { OPT_REGISTER=1, OPT_LOOP=2, OPT_BURST=4, OPT_EXACT=8, OPT_STREAM=16,
-       OPT_DUAL=32, OPT_REFILL=64 };
+       OPT_DUAL=32, OPT_REFILL=64, OPT_AFFINE=128, OPT_PAGE=256,
+       OPT_REGION=512, OPT_LEAF=1024, OPT_EXCLUSIVE=2048,
+       OPT_SHADOW=4096, OPT_BRANCH_REGION=8192 };
+#define DEFAULT_PASSES (OPT_REGISTER|OPT_LOOP|OPT_BURST|OPT_STREAM|OPT_DUAL|OPT_REFILL| \
+                        OPT_AFFINE|OPT_PAGE|OPT_REGION|OPT_LEAF|OPT_EXCLUSIVE| \
+                        OPT_SHADOW|OPT_BRANCH_REGION)
 static unsigned translation_passes(void) {
     static __thread int initialized;
     static __thread unsigned mask;
     if (!initialized) {
         const char *s = getenv("HV_TRANSLATION_PASSES");
-        mask = s ? (unsigned)strtoul(s,NULL,0) : OPT_REGISTER|OPT_LOOP|OPT_BURST|OPT_STREAM|OPT_DUAL|OPT_REFILL;
+        mask = s ? (unsigned)strtoul(s,NULL,0) : DEFAULT_PASSES;
         initialized=1;
     }
     return mask;
@@ -124,6 +129,7 @@ typedef struct {
     int overflow;
     unsigned passes;
     uint32_t resident, dirty; /* guest x6/x7/x15 live across an ALU sequence */
+    uint32_t bank; /* chosen before slot allocation, fixed through placement */
     uint64_t block_va;
 } Emit;
 
@@ -159,7 +165,8 @@ static uint32_t put_tlb_slot(Emit *e, int T, int va, int table) {
     put(e, UBFM_X(T, va, HV_TLB_PAGE_BITS, HV_TLB_PAGE_BITS + HV_TLB_BITS - 1));
     if (hv_tlb_tmajor) {
         put(e, ADD_LSL(T, 28, T, 5));
-        if (table) put(e, 0x91400000u | (uint32_t)table * (HV_TLB_SIZE * 32 / 4096) << 10 | (uint32_t)T << 5 | (uint32_t)T); /* add T, T, #table's offset */
+        uint32_t pages = hv_tlb_code(0, table) * (uint32_t)sizeof(HvTlbEntry) / 4096;
+        if (pages) put(e, 0x91400000u | pages << 10 | (uint32_t)T << 5 | (uint32_t)T); /* add T, T, #table's offset */
         return HV_CPU_TLB;
     }
     put(e, ADD_LSL(T, 28, T, 7));
@@ -393,8 +400,12 @@ static void put_branch_exit(Emit *e, uint64_t target, int plain) {
     int same_page = (target & ~((1ull << HV_TLB_PAGE_BITS) - 1)) == e->page;
     uint64_t xa = same_page ? 0 : cross_addend(e, target);
     if (same_page || xa) {
-        slot_index = __atomic_fetch_add(&e->m->nslots, 1, __ATOMIC_RELAXED); /* translations run in parallel */
-        if (slot_index >= e->m->max_slots) slot_index = ~0u; /* out of slots until the next flush: no chaining */
+        /* Thunks embed slot addresses, so a block must never borrow a slot
+           from a shorter-lived bank, even when its own slots run out. */
+        uint32_t *cursor = e->bank ? &e->m->bank_next_slot : &e->m->nslots;
+        uint32_t end = e->bank ? e->m->max_slots : e->m->bank_first_slot;
+        slot_index = __atomic_fetch_add(cursor, 1, __ATOMIC_RELAXED);
+        if (slot_index >= end) slot_index = ~0u;
     }
     if (slot_index == ~0u) {
         /* Another page may be remapped under us, so look it up by VA instead of chaining. */
@@ -905,7 +916,7 @@ static void translate_branch_reg(Emit *e, uint32_t insn, uint64_t pc) {
    for x18/x28 operands. A miss goes out of line to hv_mem_emulate, which does
    the whole instruction (writeback included) and comes back to the join. */
 static void translate_mem(Emit *e, uint32_t insn, uint64_t pc);
-static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc, int from_excl);
+static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc);
 static void put_load_field(Emit *e, int rt, uint32_t off);
 static void put_store_field(Emit *e, int rt, uint32_t off);
 
@@ -1016,11 +1027,11 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
     uint32_t size = insn >> 30;
     int rn = (insn >> 5) & 0x1f, rt = insn & 0x1f, rs = (insn >> 16) & 0x1f;
     int load = (insn >> 22) & 1;
-    if (!load && (rs == 31 || rs == rt || rs == rn)) { /* the status register is the CAS's compare value: keep these in C */
+    if (!load && (rs == 31 || rs == rt || rs == rn)) { /* unusual status register alias */
         put_helper(e, pc, insn, HV_OP_MEM);
         return;
     }
-    if (load) {
+    {
         int g_el = !(e->flags & HV_BLOCK_EL1) ? 0 : (e->flags & HV_BLOCK_PAN) ? 2 : 1;
         uint32_t bytes = 1u << size;
         uint32_t retry = e->n;
@@ -1028,7 +1039,7 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
         else if (is_stolen(rn)) put(e, LDR_X(6, 28, slot_of(rn)));
         else put(e, MOV_X(6, rn));
         uint32_t tlb = put_tlb_slot(e, 7, 6, g_el);
-        put(e, LDR_X(15, 7, tlb));
+        put(e, LDR_X(15, 7, tlb + (load ? 0 : 8)));
         put(e, SUB_X(15, 6, 15));
         put(e, 0xd1000000u | HV_TLB_ADJ << 10 | 15 << 5 | 15);
         if (size == 0)
@@ -1036,11 +1047,43 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
         else
             put(e, 0x92400000u | (64u - HV_TLB_PAGE_BITS) << 16 | (63u - HV_TLB_PAGE_BITS + size) << 10 | 15 << 5 | 15);
         put(e, CBNZ_X(15));
-        uint32_t rflags = 1u << 9 | (size ? 1u << 10 : 0) | (uint32_t)g_el << 1 | (bytes - 1) << 3;
+        uint32_t rflags = !load | 1u << 9 | (size ? 1u << 10 : 0) | (uint32_t)g_el << 1 | (bytes - 1) << 3;
         put_ool(e, (Ool){.kind = OOL_SLOW, .pc = pc, .insn = insn, .addr = 6, .retry = retry, .rflags = rflags});
         uint32_t slow = e->nool - 1;
         put(e, LDR_X(15, 7, tlb + 24));
         put(e, ADD_LSL(15, 6, 15, 0));
+        if (!load) {
+            /* Only commit the status register after the access has succeeded.
+               An alignment or permission fault must see the original STXR
+               and original register file, including its status destination. */
+            put(e, LDR_X(7, 28, HV_CPU_EXCL_ADDR));
+            put(e, 0xca0600e7u); /* eor x7, x7, x6 */
+            uint32_t wrong_addr = e->n;
+            put(e, CBNZ_X(7));
+            put(e, 0xb9400000u | (HV_CPU_EXCL_SIZE / 4) << 10 | 28 << 5 | 7);
+            put(e, 0xd1000000u | bytes << 10 | 7u << 5 | 7u);
+            uint32_t wrong_size = e->n;
+            put(e, CBNZ_X(7));
+            put(e, LDR_X(6, 28, HV_CPU_EXCL_VAL));
+            put(e, is_stolen(rt) ? LDR_X(7, 28, slot_of(rt)) : MOV_X(7, rt));
+            put(e, size << 30 | 0x08e0fc00u | 6u << 16 | 15u << 5 | 7u); /* casal */
+            put(e, LDR_X(7, 28, HV_CPU_EXCL_VAL));
+            put(e, 0xca0600e7u);
+            uint32_t lost = e->n;
+            put(e, CBNZ_X(7));
+            put_const_to(e, rs, 0);
+            uint32_t done = e->n;
+            put(e, B_OP);
+            link_here(e, wrong_addr, 0);
+            link_here(e, wrong_size, 0);
+            link_here(e, lost, 0);
+            put_const_to(e, rs, 1);
+            link_here(e, done, 0);
+            put(e, 0x92800007u);
+            put(e, STR_X(7, 28, HV_CPU_EXCL_ADDR));
+            e->ool[slow].join = e->n;
+            return;
+        }
         put(e, STR_X(6, 28, HV_CPU_EXCL_ADDR));
         put(e, 0x52800007u | bytes << 5);
         put(e, 0xb9000000u | (HV_CPU_EXCL_SIZE / 4) << 10 | 28 << 5 | 7);
@@ -1053,45 +1096,14 @@ static void translate_excl(Emit *e, uint32_t insn, uint64_t pc) {
         e->ool[slow].join = e->n;
         return;
     }
-    int a = rn;
-    if (rn == 31) {
-        put(e, ADD_SP_TO(15));
-        a = 15;
-    } else if (is_stolen(rn)) {
-        put(e, LDR_X(15, 28, slot_of(rn)));
-        a = 15;
-    }
-    put(e, LDR_X(6, 28, HV_CPU_EXCL_ADDR));
-    put(e, 0xca000000u | (uint32_t)a << 16 | 6 << 5 | 6); /* eor x6, x6, xa */
-    uint32_t to_fail = e->n;
-    put(e, CBNZ_X(6));
-    put(e, 0x92800006u);                                   /* movn x6, #0: the monitor clears either way */
-    put(e, STR_X(6, 28, HV_CPU_EXCL_ADDR));
-    put_load_field(e, rs, HV_CPU_EXCL_VAL);                /* rs = the value LDXR saw */
-    translate_mem_impl(e, size << 30 | 0x08e0fc00u | (uint32_t)rs << 16 | (uint32_t)rn << 5 | (uint32_t)rt, pc, 1); /* casal */
-    /* rs now holds what memory held: success if that is what LDXR saw. */
-    if (is_stolen(rs)) put(e, LDR_X(7, 28, slot_of(rs)));
-    else put(e, MOV_X(7, rs));
-    put(e, LDR_X(6, 28, HV_CPU_EXCL_VAL));
-    put(e, 0xca000000u | 7 << 16 | 6 << 5 | 6);            /* eor x6, x6, x7 */
-    uint32_t to_lost = e->n;
-    put(e, CBNZ_X(6));
-    put_const_to(e, rs, 0);
-    uint32_t to_done = e->n;
-    put(e, B_OP);
-    patch_branch(&e->w[to_fail], (int64_t)e->n - to_fail);
-    put(e, 0x92800006u);
-    put(e, STR_X(6, 28, HV_CPU_EXCL_ADDR));
-    patch_branch(&e->w[to_lost], (int64_t)e->n - to_lost);
-    put_const_to(e, rs, 1);
-    patch_branch(&e->w[to_done], (int64_t)e->n - to_done);
+
 }
 
 static void translate_mem(Emit *e, uint32_t insn, uint64_t pc) {
-    translate_mem_impl(e, insn, pc, 0);
+    translate_mem_impl(e, insn, pc);
 }
 
-static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc, int from_excl) {
+static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc) {
     HvMemOp op;
     if (hv_mem_decode(insn, &op) != 0) {
         put_helper(e, pc, insn, HV_OP_UNDEF);
@@ -1208,9 +1220,25 @@ static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc, int from_exc
        makes an access that runs into the next page miss. Uses no flags. */
     int el_idx = g_el;
     uint32_t slow = ~0u;
+    int addend = U;
     if (!role) {
-    uint32_t tlb = put_tlb_slot(e, T, addr, el_idx);
+    /* A separate projection for ordinary EL0 reads. It shares the canonical
+       entry's page checks and refill, but each tag/addend pair is 16 bytes.
+       With a direct base, A is free. Fetch both words before checking the
+       tag, retaining T for the exact out-of-line recheck on page tails. */
+    int dense = !el_idx && op.load && !op.store && hv_dense_reads() &&
+                (op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_LITERAL || op.kind == HV_MEM_LDRA);
+    uint32_t tlb;
+    if (dense) {
+        put(e, UBFM_X(T, addr, HV_TLB_PAGE_BITS, HV_TLB_PAGE_BITS + HV_TLB_BITS - 1));
+        put(e, ADD_LSL(T, 28, T, 4));
+        tlb = HV_CPU_TLB;
+    } else tlb = put_tlb_slot(e, T, addr, el_idx);
     put(e, LDR_X(U, T, tlb + (op.store ? 8 : 0)));
+    if (dense && direct) {
+        addend = A;
+        put(e, LDR_X(A, T, tlb + 8));
+    }
     put(e, SUB_X(U, addr, U));
     int host_align = (op.align || op.kind == HV_MEM_ORDERED) && op.bytes > 1;
     if (host_align) {
@@ -1231,7 +1259,7 @@ static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc, int from_exc
     int writeback=op.mode==HV_ADDR_PRE || op.mode==HV_ADDR_POST;
     int retry_base=(e->passes & OPT_REFILL) && (op.kind==HV_MEM_SINGLE || op.kind==HV_MEM_PAIR) &&
                    (op.vec || op.rn==31 || (op.rn!=op.rt && (op.kind!=HV_MEM_PAIR || op.rn!=op.rt2)));
-    int can_refill = !vec_kind && (!rmw || !from_excl) && (!writeback || retry_base) && op.bytes <= 64 && !e->slow_mem;
+    int can_refill = !vec_kind && (!writeback || retry_base) && op.bytes <= 64 && !e->slow_mem;
     /* hv_tlb_refill's flags: bit 9 set (so never 0), bit 10 align, bit 0 write, bits 2..1 the table, 8..3 bytes - 1 */
     uint32_t rflags = can_refill ? 1u << 9 | (uint32_t)(host_align ? 1u << 10 : 0) |
                                    (uint32_t)(op.store ? 1 : 0) | (uint32_t)el_idx << 1 | (op.bytes - 1) << 3 : 0;
@@ -1242,7 +1270,7 @@ static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc, int from_exc
                      .t = (uint8_t)T, .u = (uint8_t)U, .bytes = (uint8_t)op.bytes,
                      .tag_off = tlb + (op.store ? 8 : 0), .retry = retry, .rflags = rflags});
     slow = e->nool - 1;
-    put(e, LDR_X(U, T, tlb + 24));
+    if (addend == U) put(e, LDR_X(U, T, tlb + (dense ? 8 : 24)));
     }
     /* Single loads and stores take [addr, addend] directly; the rest want the host address in A. */
     int reg_offset = op.kind == HV_MEM_SINGLE || op.kind == HV_MEM_LITERAL || op.kind == HV_MEM_LDRA;
@@ -1298,8 +1326,8 @@ static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc, int from_exc
             out = size << 30 | 0x39000000u | (uint32_t)op.vec << 26 | opc << 22 | (uint32_t)(gimm >> op.size) << 10 | (uint32_t)A << 5 | rt;
         else if (role) /* LDUR/STUR [A, #gimm] */
             out = size << 30 | 0x38000000u | (uint32_t)op.vec << 26 | opc << 22 | ((uint32_t)gimm & 0x1ff) << 12 | (uint32_t)A << 5 | rt;
-        else /* LDR/STR (register), LSL #0: [addr, U] */
-            out = size << 30 | 0x38206800u | (uint32_t)op.vec << 26 | opc << 22 | (uint32_t)U << 16 | (uint32_t)addr << 5 | rt;
+        else /* LDR/STR (register), LSL #0: [addr, addend] */
+            out = size << 30 | 0x38206800u | (uint32_t)op.vec << 26 | opc << 22 | (uint32_t)addend << 16 | (uint32_t)addr << 5 | rt;
         break;
     }
     case HV_MEM_VEC_MULTI:
@@ -2362,6 +2390,37 @@ static void stream_loop(Emit *e, const uint32_t *code, unsigned max) {
     for(unsigned k=0;k<guards;k++)link_here(e,miss[k],0);
 }
 
+#include "affine_loop.inc"
+#include "page_loop.inc"
+#include "shadow_loop.inc"
+#include "branch_region.inc"
+#include "reg_region.inc"
+#include "leaf_inline.inc"
+#include "exclusive_region.inc"
+
+/* A guarded loop emits a fast prefix followed by ordinary code for a miss.
+   A control-flow region consumes the complete block and its terminator. */
+static unsigned loop_prefix(Emit *e, const uint32_t *code, unsigned max) {
+    if (!max || e->nogroup != 2 || e->no_ijc || e->m->trace || e->slow_mem ||
+        e->flat || check_exits_always() || e->m->jit.capacity < 4096) return 0;
+    if ((e->passes & OPT_AFFINE) && affine_loop(e, code, max)) return 0;
+    if ((e->passes & OPT_PAGE) && page_loop(e, code, max)) return 0;
+    if ((e->passes & OPT_SHADOW) && shadow_loop(e, code, max)) return 0;
+    stream_loop(e,code,max);
+    if (!e->n && (e->passes & OPT_BRANCH_REGION)) return branch_region(e,code,max);
+    return 0;
+}
+
+static unsigned translate_region(Emit *e, const uint32_t *code, unsigned left) {
+    if ((code[0] & 0xfc000000u) == 0x94000000u && (e->passes & OPT_LEAF))
+        return inline_leaf(e, code, left);
+    if (left < 2 || hv_classify(code[0]) != HV_INSN_MEMORY) return 0;
+    unsigned n;
+    if ((e->passes & OPT_EXCLUSIVE) && (n = exclusive_region(e, code, left))) return n;
+    if ((e->passes & OPT_REGION) && (n = reg_region(e, code, left))) return n;
+    return translate_burst(e, code, left);
+}
+
 static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail, int nogroup);
 
 int hv_translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32_t avail) {
@@ -2381,6 +2440,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->overflow = 0;
     e->flags = b->flags;
     e->passes = translation_passes();
+    e->bank = b->bank;
     e->resident=e->dirty=0;
     e->block_va=b->va;
     e->slow_mem = m->slow_mem;
@@ -2395,9 +2455,9 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     uint32_t max = avail < HV_MAX_BLOCK_INSNS ? avail : HV_MAX_BLOCK_INSNS;
     plan_groups(e, code, max, b->va);
     e->cur_pc=b->va;
-    stream_loop(e,code,max);
-    uint32_t i = 0;
-    int ended = 0;
+    uint32_t i = loop_prefix(e,code,max);
+    int ended = i != 0;
+    if (nogroup != 2) stream_loop(e,code,max);
     while (i < max && !ended) {
         uint64_t pc = b->va + 4ull * i;
         if (i > 0 && (pc == m->stop_pc || pc == m->stop_pc2)) break; /* so the dispatcher sees stop_pc at a block start */
@@ -2406,14 +2466,17 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         e->u_prev = e->u_live, e->u_live = 0;
         uint32_t n0 = e->n;
         if (nogroup==2) {
-            unsigned run=translate_burst(e,code+i,max-i);
+            unsigned run=translate_region(e,code+i,max-i);
             if(run) {
                 if(m->stats_interval) {
-                    m->stats.kind_insns[HV_INSN_MEMORY & 15]+=run;
-                    m->stats.kind_words[HV_INSN_MEMORY & 15]+=e->n-n0;
+                    for(unsigned j=0;j<run;j++)
+                        m->stats.kind_insns[hv_classify(code[i+j]) & 15]++;
+                    m->stats.kind_words[hv_classify(code[i]) & 15]+=e->n-n0;
                 }
                 i+=run;
                 e->after[i-1]=e->n;
+                if (e->overflow || e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS ||
+                    e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL) break;
                 continue;
             }
         }
@@ -2475,29 +2538,33 @@ int hv_branch_retarget(uint32_t *w, int64_t off) {
 }
 
 /* Each CPU places code in its own 1 MB at a time. */
-static __thread struct {
+typedef struct {
     HvMachine *m;
-    uint64_t gen;
+    uint64_t cookie, gen;
     uint32_t *hot, *cold;
-} chunk;
+} JitChunk;
+static __thread JitChunk chunks[2];
 
-static int chunk_take(HvMachine *m, uint32_t hot, uint32_t cold, uint32_t **hot_at, uint32_t **cold_at) {
+static int chunk_take(HvMachine *m, uint32_t bank, uint32_t hot, uint32_t cold, uint32_t **hot_at, uint32_t **cold_at) {
+    JitChunk *chunk = &chunks[bank];
+    HvJitRegion *region = bank ? &m->bank_jit : &m->jit;
     uint64_t gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST);
-    if (chunk.m != m || chunk.gen != gen || !chunk.hot || (size_t)(chunk.cold - chunk.hot) < (size_t)hot + cold) {
+    if (chunk->m != m || chunk->cookie != m->jit_cookie || chunk->gen != gen ||
+        !chunk->hot || (size_t)(chunk->cold - chunk->hot) < (size_t)hot + cold) {
         size_t want = JIT_CHUNK_WORDS;
-        if (want > m->jit.capacity) want = m->jit.capacity;
+        if (want > region->capacity) want = region->capacity;
         if (want < (size_t)hot + cold) want = (size_t)hot + cold;
-        uint32_t *p = hv_jit_reserve(&m->jit, want);
+        uint32_t *p = hv_jit_reserve(region, want);
         if (!p) {
-            chunk.hot = NULL;
+            chunk->hot = NULL;
             return -1;
         }
-        chunk.m = m, chunk.gen = gen, chunk.hot = p, chunk.cold = p + ((want + 1) & ~(size_t)1);
+        *chunk = (JitChunk){m, m->jit_cookie, gen, p, p + ((want + 1) & ~(size_t)1)};
     }
-    *hot_at = chunk.hot;
-    chunk.hot += hot;
-    chunk.cold -= cold;
-    *cold_at = chunk.cold;
+    *hot_at = chunk->hot;
+    chunk->hot += hot;
+    chunk->cold -= cold;
+    *cold_at = chunk->cold;
     return 0;
 }
 
@@ -2505,7 +2572,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     Emit *e = &E;
     uint32_t pad = hv_knob[HV_K_TEST1] & ~1u; /* HV_K1: words of nothing after each block's hot part, to see what density is worth */
     uint32_t *dst, *cold;
-    if (chunk_take(m, e->nhot + pad, e->ncold, &dst, &cold) != 0) return -1;
+    if (chunk_take(m, e->bank, e->nhot + pad, e->ncold, &dst, &cold) != 0) return -1;
     for (uint32_t k = 0; k < e->nrel; k++) {
         uint32_t at = e->rel[k].at, target = e->rel[k].target;
         if (e->rel[k].from_cold) patch_branch(&e->cold[at], (dst + target) - (cold + at));
@@ -2529,6 +2596,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
         }
         if (!code) continue;
         m->slots[slot] = (uint64_t)(uintptr_t)code;
+        if (!hv_bank_can_patch(m, slot, code)) continue;
         uint32_t at = e->site[k].at;
         int64_t off = code - ((e->site[k].cold ? cold : dst) + at);
         if (off >= -(1 << 25) && off < (1 << 25)) (e->site[k].cold ? e->cold : e->hot)[at] = 0x14000000u | (uint32_t)(off & 0x3ffffff);

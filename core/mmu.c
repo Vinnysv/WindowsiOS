@@ -138,6 +138,29 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
 }
 
 int hv_tlb_tmajor;
+int hv_tlb_dense;
+
+/* Only the owning CPU publishes translations, within walk_begin/walk_end.
+   A remote TLBI clears both tags with the same walk_seq protocol. Never
+   replace an addend on a remote invalidation, since the owner might already
+   have consumed its tag. No libc calls here (hv_tlb_refill has live SIMD). */
+static inline void mirror_read(HvCpu *cpu, const HvTlbEntry *e) {
+    if (!hv_dense_reads()) return;
+    uint32_t slot = (uint32_t)(e - cpu->tlb) - HV_TLB_SIZE / 2;
+    if (slot >= HV_TLB_SIZE) return;
+    HvTlbRead *r = &cpu->tlb_read[slot];
+    r->addend = e->addend;
+    __atomic_store_n(&r->read_tag, __atomic_load_n(&e->read_tag, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+}
+
+static inline void clear_entry(HvCpu *cpu, HvTlbEntry *e) {
+    if (hv_dense_reads()) {
+        uint32_t slot = (uint32_t)(e - cpu->tlb) - HV_TLB_SIZE / 2;
+        if (slot < HV_TLB_SIZE)
+            __atomic_store_n(&cpu->tlb_read[slot].read_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
+    }
+    memset(e, 0x80, sizeof *e);
+}
 
 void hv_tlb_flush(HvCpu *cpu) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
@@ -365,7 +388,7 @@ void hv_tlb_flush_user(HvCpu *cpu) {
         for (uint32_t k = 0; k < n; k++) {
             HvTlbEntry *e = &cpu->tlb[0] + cpu->user_fills[k];
             uint64_t tag = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ : e->exec_tag != HV_TLB_INVALID ? hv_exec_key(e->exec_tag, e->addend) : e->write_tag + HV_TLB_ADJ;
-            if (e->read_tag != HV_TLB_INVALID || e->exec_tag != HV_TLB_INVALID || e->write_tag != HV_TLB_INVALID) if (!((tag >> 55) & 1)) memset(e, 0x80, sizeof *e); /* the slot may hold a kernel page by now */
+            if (e->read_tag != HV_TLB_INVALID || e->exec_tag != HV_TLB_INVALID || e->write_tag != HV_TLB_INVALID) if (!((tag >> 55) & 1)) clear_entry(cpu, e); /* the slot may hold a kernel page by now */
         }
         return;
     }
@@ -373,7 +396,7 @@ void hv_tlb_flush_user(HvCpu *cpu) {
         for (uint32_t i = 0; i < HV_TLB_SIZE; i++) {
             HvTlbEntry *e = hv_tlb_ent(cpu, i, t);
             uint64_t tag = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ : e->exec_tag != HV_TLB_INVALID ? hv_exec_key(e->exec_tag, e->addend) : e->write_tag + HV_TLB_ADJ;
-            if (e->read_tag != HV_TLB_INVALID || e->exec_tag != HV_TLB_INVALID || e->write_tag != HV_TLB_INVALID) if (!((tag >> 55) & 1)) memset(e, 0x80, sizeof *e);
+            if (e->read_tag != HV_TLB_INVALID || e->exec_tag != HV_TLB_INVALID || e->write_tag != HV_TLB_INVALID) if (!((tag >> 55) & 1)) clear_entry(cpu, e);
         }
 }
 
@@ -394,7 +417,7 @@ void hv_tlb_flush_user_range(HvCpu *cpu, uint64_t va, uint64_t len) {
         if ((tag >> 55) & 1) continue; /* the slot holds a kernel page by now */
         /* Any overlap (a 4 KB-granule range may start inside the page); tagged addresses: by the low 56 bits. */
         uint64_t pg = tag & 0x00ffffffffffffffull;
-        if (pg < lo + len && pg + PAGE_MASK + 1 > lo) memset(e, 0x80, sizeof *e);
+        if (pg < lo + len && pg + PAGE_MASK + 1 > lo) clear_entry(cpu, e);
     }
 }
 
@@ -417,7 +440,7 @@ void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
             uint64_t tag = e->read_tag != HV_TLB_INVALID ? e->read_tag + HV_TLB_ADJ : e->exec_tag != HV_TLB_INVALID ? hv_exec_key(e->exec_tag, e->addend) : e->write_tag + HV_TLB_ADJ;
             if (!((tag >> 55) & 1)) continue; /* a process's page */
             uint64_t pg = tag & 0x00ffffffffffffffull;
-            if (pg < hi && pg + PAGE_MASK + 1 > lo) memset(e, 0x80, sizeof *e);
+            if (pg < hi && pg + PAGE_MASK + 1 > lo) clear_entry(cpu, e);
         }
     hv_ijc_reset(cpu, 1);
 }
@@ -426,6 +449,12 @@ void hv_tlb_flush_kernel_range(HvCpu *cpu, uint64_t va, uint64_t len) {
    on, so drop just the write permission of the entries that map it. */
 static int maps_writable(const HvTlbEntry *e, const uint8_t *host_page) {
     return e->write_tag != HV_TLB_INVALID && (const uint8_t *)(uintptr_t)(e->write_tag + HV_TLB_ADJ + e->addend) == host_page;
+}
+
+/* Physical-page write hints outlive a table-layout change. A stale hint
+   must never address a read-plane addend as if it were a write tag. */
+static inline int usable_hint(uint64_t c) {
+    return c && (!hv_dense_reads() || c > HV_TLB_SIZE / 2);
 }
 
 /* RAM page pg just became code: drop write permission from cpu's entries for it. */
@@ -440,7 +469,7 @@ void hv_tlb_protect_code_page(HvCpu *cpu, HvRam *ram, uint64_t pg) {
     }
     for (int k = 0; k < 3; k++) {
         uint64_t c = h >> (16 * k) & 0xffff;
-        if (!c) continue;
+        if (!usable_hint(c)) continue;
         HvTlbEntry *e = &cpu->tlb[0] + (c - 1);
         if (maps_writable(e, host_page)) e->write_tag = HV_TLB_INVALID;
     }
@@ -557,7 +586,7 @@ void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
     if (!((va >> 55) & 1)) hv_tlb_stash_drop(cpu, asid);
     for (int el = 0; el < 3; el++) {
         HvTlbEntry *e = hv_tlb_ent(cpu, idx, el);
-        memset(e, 0x80, sizeof *e);
+        clear_entry(cpu, e);
     }
     HvPerCpu *p = cpu->pc_state;
     if (p) {
@@ -576,7 +605,7 @@ void hv_tlb_flush_va_asid(HvCpu *cpu, uint64_t va, int asid) {
                     uint64_t pg = tag & 0x00ffffffffffffffull;
                     if (pg >= lo && pg < hi) {
                         if (e->exec_tag != HV_TLB_INVALID) had_exec = 1;
-                        memset(e, 0x80, sizeof *e);
+                        clear_entry(cpu, e);
                     }
                 }
             }
@@ -668,7 +697,7 @@ static void write_guard(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code, HvTl
         for (int k = 0; k < 3; k++) {
             uint64_t c = old >> (16 * k) & 0xffff;
             if (c == mine) have = 1;
-            else if (place < 0 && (!c || !maps_writable(&cpu->tlb[0] + (c - 1), host_page))) place = k;
+            else if (place < 0 && (!usable_hint(c) || !maps_writable(&cpu->tlb[0] + (c - 1), host_page))) place = k;
         }
         if (!have) now = place >= 0 ? (old & ~(0xffffull << (16 * place))) | mine << (16 * place) : HV_WHINT_MANY;
         if (now != old) __atomic_store_n(hint, now, __ATOMIC_RELAXED);
@@ -737,6 +766,7 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
         e->write_tag = HV_TLB_INVALID;
     if (cpu->m->watch_pa && (cpu->m->watch_pa & ~PAGE_MASK) == page_pa) e->write_tag = HV_TLB_INVALID;
     e->exec_tag = w->x ? hv_exec_key(page_va, e->addend) : HV_TLB_INVALID;
+    if (!table) mirror_read(cpu, e);
     if (e->write_tag != HV_TLB_INVALID) write_guard(cpu, ram, pg, hv_tlb_code(slot, table), e);
     if ((cpu->sctlr_el1 & 1) && w->block_size > (1ull << HV_TLB_PAGE_BITS) && cpu->pc_state) {
         if (w->block_size <= (1ull << 21)) {
@@ -783,6 +813,7 @@ int hv_tlbi_drop_remote_va(HvCpu *target, uint64_t va, int asid) {
     if (!((va >> 55) & 1)) stash_drop(p, asid);
     uint32_t idx = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
     int fetched = 0; /* the target may be running code from the page: it must leave and look again */
+    if (hv_dense_reads()) __atomic_store_n(&target->tlb_read[idx].read_tag, HV_TLB_INVALID, __ATOMIC_RELAXED);
     for (int t = 0; t < 3; t++) { /* the slot whatever its tag byte, as hv_tlb_flush_va_asid does */
         HvTlbEntry *e = hv_tlb_ent(target, idx, t);
         uint64_t x = __atomic_load_n(&e->exec_tag, __ATOMIC_RELAXED);
@@ -1065,14 +1096,14 @@ void hv_tlb_flush_kernel(HvCpu *cpu) {
     if (n <= HV_KERNEL_FILLS) {
         for (uint32_t k = 0; k < n; k++) {
             HvTlbEntry *e = &cpu->tlb[0] + cpu->kernel_fills[k];
-            if (kernel_entry(e)) memset(e, 0x80, sizeof *e);
+            if (kernel_entry(e)) clear_entry(cpu, e);
         }
         return;
     }
     for (int t = 0; t < 3; t++)
         for (uint32_t i = 0; i < HV_TLB_SIZE; i++) {
             HvTlbEntry *e = hv_tlb_ent(cpu, i, t);
-            if (kernel_entry(e)) memset(e, 0x80, sizeof *e);
+            if (kernel_entry(e)) clear_entry(cpu, e);
         }
 }
 
@@ -1131,12 +1162,12 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
                 s->slot[k] = code;
                 s->ent[k++] = *e;
             }
-            memset(e, 0x80, sizeof *e);
+            clear_entry(cpu, e);
         }
     } else {
         for (uint32_t i = 0; i < HV_TLB_SIZE; i++)
             for (int t = 0; t < 3; t++)
-                if (user_entry(hv_tlb_ent(cpu, i, t))) memset(hv_tlb_ent(cpu, i, t), 0x80, sizeof(HvTlbEntry));
+                if (user_entry(hv_tlb_ent(cpu, i, t))) clear_entry(cpu, hv_tlb_ent(cpu, i, t));
     }
     if (s) {
         if (k) s->n = k;
@@ -1153,6 +1184,7 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
             for (uint32_t j = 0; j < r->n; j++) {
                 HvTlbEntry *e = &cpu->tlb[0] + r->slot[j];
                 *e = r->ent[j];
+                mirror_read(cpu, e);
                 cpu->user_fills[cpu->nuser_fills++] = r->slot[j];
                 if (e->write_tag != HV_TLB_INVALID) {
                     const uint8_t *host = (const uint8_t *)(uintptr_t)(e->write_tag + HV_TLB_ADJ + e->addend);

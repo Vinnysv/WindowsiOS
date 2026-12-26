@@ -56,10 +56,14 @@ PROGRAM win_terrain
     bl bench_windows
 END win_terrain
 #include "../../tests/arm64/windows-terrain.inc"
+#include "../../tests/arm64/workloads.inc"
 """+text+"\n.text\n"+bench[i:])
 test=Path("tests/test_bench.c").read_text()
 test=test.replace('DECLARE_PROGRAM(bench_calls);','DECLARE_PROGRAM(terrain);\nDECLARE_PROGRAM(win_terrain);\nDECLARE_PROGRAM(bench_calls);')
 test=test.replace('TEST_PROGRAM(bench_loop),','TEST_PROGRAM(bench_loop), TEST_PROGRAM(terrain), TEST_PROGRAM(win_terrain),')
+for name in ('bench_filter','bench_leaf','bench_pixels','bench_atomic','bench_vecptr'):
+    test=test.replace('DECLARE_PROGRAM(bench_calls);',f'DECLARE_PROGRAM({name});\nDECLARE_PROGRAM(bench_calls);')
+    test=test.replace('TEST_PROGRAM(bench_copy),', f'TEST_PROGRAM(bench_copy), TEST_PROGRAM({name}),')
 test=test.replace('m.chain = 1;', '''m.chain = 1;
     if(getenv("HV_GROUPS"))hv_knob[HV_K_GROUPS]=atoi(getenv("HV_GROUPS"));
     if(getenv("HV_SUPERBLOCKS"))hv_knob[HV_K_SUPERBLOCKS]=atoi(getenv("HV_SUPERBLOCKS"));''')

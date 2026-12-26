@@ -6,6 +6,7 @@ buffer in the helper, translated RAM and translated MMU modes.
 """
 from pathlib import Path
 from random import Random
+import loop_cases, region_cases
 rng=Random(174923)
 out=Path("build/armtest")
 asm=(out/"mem_programs.S").read_text()
@@ -45,6 +46,11 @@ for i in range(64):
         block.append(f"ldrb w{r},[x9,#{off}]")
     block += [f"END {name}"]
     blocks.append("\n".join(block))
+for name, body in loop_cases.cases() + region_cases.cases():
+    if name in names:
+        raise ValueError(name)
+    names.append(name)
+    blocks.append("\n".join([f"PROGRAM {name}",*body,f"END {name}"]))
 idx=asm.rindex(".p2align 14")
 (out/"mem_programs.S").write_text(asm[:idx]+"\n"+"\n".join(blocks)+"\n"+asm[idx:])
 test=test.replace("DECLARE_PROGRAM(streams);","DECLARE_PROGRAM(streams);\n"+

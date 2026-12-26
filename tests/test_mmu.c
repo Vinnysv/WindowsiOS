@@ -1,10 +1,11 @@
 // Stage 1 walker: granules, block sizes, TTBR0/TTBR1, TBI, permissions and
-// fault codes, checked directly against hv_mmu_walk.
+// fault codes, checked against hv_mmu_walk and translated EL0 loads.
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "machine.h"
+#include "dispatch.h"
 #include "mmu.h"
 #include "sysreg.h"
 
@@ -61,6 +62,132 @@ static void expect(const char *what, HvCpu *cpu, uint64_t va, HvAccess acc, int 
                (unsigned long long)w.pa, w.fsc, (unsigned long long)want_pa, want_fsc);
         failures++;
     }
+}
+
+/* Run the same translated instruction throughout. A correct walker alone
+   cannot detect a stale read tag/addend still in use by generated code. */
+#define LOAD_PC 0x41000ull
+static void check_load(HvCpu *cpu, const char *what, uint64_t va, uint64_t want, uint32_t fsc) {
+    const uint64_t untouched = 0xababababababababull;
+    cpu->el = 0;
+    cpu->spsel = 0;
+    cpu->pc = LOAD_PC;
+    cpu->x[2] = va;
+    cpu->x[3] = untouched;
+    cpu->esr_el1 = cpu->far_el1 = cpu->elr_el1 = 0;
+    int result = hv_run_one(cpu);
+    int ok = result == HV_EXIT_BRANCH && cpu->x[2] == va;
+    if (fsc) {
+        ok &= cpu->el == 1 && cpu->exit_reason == HV_EXIT_EXCEPTION &&
+              cpu->elr_el1 == LOAD_PC && cpu->far_el1 == va &&
+              cpu->esr_el1 == (0x92000000u | fsc) && cpu->x[3] == untouched;
+    } else {
+        ok &= cpu->el == 0 && cpu->pc == LOAD_PC + 4 && cpu->x[3] == want;
+    }
+#ifdef HV_DENSE_READ_LAYOUT
+    if (hv_dense_reads()) {
+        uint32_t slot = (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1);
+        HvTlbEntry *ent = hv_tlb_ent(cpu, slot, 0);
+        ok &= cpu->tlb_read[slot].read_tag == ent->read_tag &&
+              (ent->read_tag == HV_TLB_INVALID || cpu->tlb_read[slot].addend == ent->addend);
+    }
+#endif
+    checks++;
+    if (!ok) {
+        printf("  FAIL EL0 %s: VA %llx exit %d PC %llx x3 %llx expected %llx ESR %llx expected FSC %x FAR %llx ELR %llx\n",
+               what, (unsigned long long)va, result, (unsigned long long)cpu->pc, (unsigned long long)cpu->x[3],
+               (unsigned long long)(fsc ? untouched : want), (unsigned long long)cpu->esr_el1, fsc,
+               (unsigned long long)cpu->far_el1, (unsigned long long)cpu->elr_el1);
+        failures++;
+    }
+}
+
+/* Windows performs the TTBR0 change under a transient ASID 0 in TTBR1. */
+static void switch_process(HvCpu *cpu, uint64_t root, uint64_t asid) {
+    cpu->el = cpu->spsel = 1;
+    cpu->x[0] = 0;
+    hv_sysreg_msr(cpu, 0xd5182020u, 0);
+    cpu->x[0] = root;
+    hv_sysreg_msr(cpu, 0xd5182000u, 0);
+    cpu->x[0] = asid << 48;
+    hv_sysreg_msr(cpu, 0xd5182020u, 0);
+}
+
+static void translated_loads(HvMachine *m, HvCpu *cpu) {
+    hv_cpu_reset(cpu, m);
+    pt_next = 0;
+    const uint64_t va = 0x62000, alias = va + ((uint64_t)HV_TLB_SIZE << HV_TLB_PAGE_BITS);
+    const uint64_t code = PT_PA + 0xc0000, a = PT_PA + 0xd0000, b = PT_PA + 0xe0000;
+    const uint64_t ro = PAGE | AF | AP(3), data = ro | UXN;
+    const uint64_t root_a = alloc_table(), root_b = alloc_table();
+    map(root_a, 12, 39, LOAD_PC, 3, code | ro, 0);
+    map(root_b, 12, 39, LOAD_PC, 3, code | ro, 0);
+    uint64_t *pte = map(root_a, 12, 39, va, 3, a | data, 0);
+    map(root_a, 12, 39, va + 4096, 3, b | data, 0);
+    map(root_a, 12, 39, alias, 3, b | data, 0);
+    map(root_b, 12, 39, va, 3, b | data, 0);
+    *host(code) = 0xf9400043u; /* ldr x3,[x2] */
+    *host(a) = 0x56789abcdef01234ull;
+    *host(b) = 0xfedcba9876543210ull;
+    *host(a + 4088) = 0xdecafbad12345678ull;
+    m->stop_pc = LOAD_PC + 4;
+    m->stop_pc2 = 0x400; /* lower EL synchronous exception vector */
+    cpu->tcr_el1 = 25 | (1ull << 22) | (1ull << 23) | (5ull << 32) | (1ull << 36);
+    cpu->mair_el1 = 0xff;
+    cpu->sctlr_el1 |= 1;
+    switch_process(cpu, root_a, 11);
+    for (int i = 0; i < 16; i++) {
+        check_load(cpu, "A refill", va, *host(a), 0);
+        check_load(cpu, "A hit", va, *host(a), 0);
+        check_load(cpu, "collision", alias, *host(b), 0);
+        check_load(cpu, "alias hit", alias, *host(b), 0);
+    }
+    check_load(cpu, "last eight bytes", va + 4088, *host(a + 4088), 0);
+    check_load(cpu, "split over nonadjacent RAM", va + 4092, (*host(b) << 32) | (*host(a + 4088) >> 32), 0);
+    for (int i = 0; i < 8; i++) {
+        switch_process(cpu, root_b, 22);
+        check_load(cpu, "B same VA", va, *host(b), 0);
+        switch_process(cpu, root_a, 11);
+        check_load(cpu, "A restored", va, *host(a), 0);
+    }
+    *pte = b | data;
+    hv_tlb_flush_va_asid(cpu, va, 11);
+    check_load(cpu, "local remap", va, *host(b), 0);
+    *pte = a | data;
+    hv_tlb_flush_user_range(cpu, va - 4096, 8192);
+    check_load(cpu, "range remap", va, *host(a), 0);
+    *pte = b | data;
+    checks++;
+    if (hv_tlbi_drop_remote_va(cpu, va, 11) != 1) {
+        printf("  FAIL remote invalidation of a quiescent 4K mapping\n");
+        failures++;
+    }
+    check_load(cpu, "remote remap", va, *host(b), 0);
+    *pte = b | PAGE | AF | AP(0) | UXN;
+    hv_tlb_flush_user(cpu);
+    check_load(cpu, "permission revoked", va, 0, HV_FSC_PERMISSION(3));
+    *pte = a | data;
+    hv_tlb_flush(cpu);
+    check_load(cpu, "permission restored", va, *host(a), 0);
+    /* Overflow the per-process fill log to force the full table scan. */
+    uint64_t pa;
+    for (unsigned i = 0; i <= HV_USER_FILLS; i++)
+        hv_mmu_access(cpu, va, HV_ACC_READ, 0, &pa);
+    *pte = b | data;
+    hv_tlb_flush_user(cpu);
+    check_load(cpu, "overflow remap", va, *host(b), 0);
+    *pte = 0;
+    hv_tlb_flush_va(cpu, va);
+    check_load(cpu, "unmapped", va, 0, HV_FSC_TRANSLATION(3));
+
+    /* A TLBI of a different 4K slot in the same 2M mapping must evict
+       the cached subpage as well. */
+    const uint64_t large = 0x20000000;
+    uint64_t *block = map(root_a, 12, 39, large, 2, PT_PA | BLOCK | AF | AP(3) | UXN, 0);
+    check_load(cpu, "large block", large + (a - PT_PA), *host(a), 0);
+    *block = 0;
+    hv_tlb_flush_va_asid(cpu, large, 11);
+    check_load(cpu, "large block revoked", large + (a - PT_PA), 0, HV_FSC_TRANSLATION(2));
 }
 
 int main(void) {
@@ -369,6 +496,7 @@ int main(void) {
         }
     }
 
+    translated_loads(&m, &cpu);
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

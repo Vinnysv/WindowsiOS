@@ -1,0 +1,167 @@
+/* Version a small, counted loop with several paths to its header.
+
+     add   index, index, #step
+     cmp   index, #limit
+     b.eq/hs done
+     add   address, base, index [, lsl #scale]
+     ... loads from address, arithmetic, conditional continues ...
+     b     header
+
+   Prove all reads safe before running even the first iteration. Only two
+   TLB entries can cover this range. Their read tags must match exactly and
+   both mappings must have the same displacement. A missing or discontiguous
+   mapping, even on a path that might never execute, falls through to the
+   ordinary translator with all guest state intact.
+
+   x7 holds the translated base, x6 the address within it. Keep guest x15
+   resident for the whole region, including the conditional backedges. The
+   original address ADD still runs, so subsequent guest instructions and
+   every exit see the virtual address or its last guest-written value. */
+static int affine_loop(Emit *e, const uint32_t *code, unsigned max) {
+    enum { LIMIT = 32, LANES = 4 };
+    if (max < 6 || e->n || e->no_ijc || e->m->trace || e->slow_mem ||
+        e->flat || e->nogroup != 2 || e->m->jit.capacity < 4096 ||
+        check_exits_always() || (code[0] & 0xffc00000u) != 0x91000000u) return 0;
+
+    /* Snapshot once. Emit only words that the decoder examined. */
+    uint32_t body[LIMIT];
+    if (max > LIMIT) max = LIMIT;
+    memcpy(body, code, max * sizeof(*body));
+    unsigned index = body[0] & 31, step = (body[0] >> 10) & 4095;
+    uint32_t branch = body[2] & 0xff00001fu;
+    /* B.HS works for any positive step. B.EQ needs a unit step so
+       the index cannot skip the limit. */
+    if ((body[0] & 0xffc00000u) != 0x91000000u || !step || index == 31 || is_stolen(index) ||
+        ((body[0] >> 5) & 31) != index ||
+        (body[1] & 0xffc003ffu) != (0xf100001fu | index << 5) ||
+        (branch != 0x54000002u && !(step == 1 && branch == 0x54000000u))) return 0;
+    unsigned bound = (body[1] >> 10) & 4095;
+    if (step >= bound || (body[3] & 0xffe0f000u) != 0x8b000000u) return 0;
+    unsigned addr = body[3] & 31, base = (body[3] >> 5) & 31;
+    unsigned rm = (body[3] >> 16) & 31, scale = (body[3] >> 10) & 3;
+    if (base == index && !scale) base = rm, rm = index;
+    if (rm != index || base == index || addr == index || base == addr ||
+        base == 31 || addr == 31 || is_stolen(base) || is_stolen(addr)) return 0;
+    const uint32_t fixed = (1u << index) | (1u << base);
+    const uint32_t reserved = (1u << 6) | (1u << 7) | (1u << 18) | (1u << 28);
+    int lo = 0, hi = 0, addr_live = 1;
+    unsigned loads = 0, touched = 0, back = 0, n;
+    for (n = 4; n < max; n++) {
+        uint32_t w = body[n];
+        if ((w & 0xfc000000u) == B_OP && sext(w & 0x3ffffff, 26) == -(int64_t)n) break;
+        /* A continue may skip any number of loads. All paths either
+           reach the header again or leave through its one exit. */
+        if ((w & 0x7e000000u) == 0x34000000u || (w & 0x7e000000u) == 0x36000000u) {
+            int bits = (w & 0x02000000u) ? 14 : 19;
+            unsigned test = 1u << (w & 31);
+            if ((test & reserved) || sext(w >> 5, bits) != -(int64_t)n) return 0;
+            touched |= test;
+            back |= 1u << n;
+            continue;
+        }
+        if ((w & 0xff000010u) == 0x54000000u && sext(w >> 5, 19) == -(int64_t)n) {
+            back |= 1u << n;
+            continue;
+        }
+        HvInsnKind kind = hv_classify(w);
+        uint32_t writes = 0;
+        if (kind == HV_INSN_MEMORY) {
+            HvMemOp op;
+            if (!addr_live || hv_mem_decode(w, &op) || !group_op(&op) ||
+                !op.load || op.store || op.vec || op.rn != addr ||
+                op.mode != HV_ADDR_OFFSET) return 0;
+            writes = 1u << op.rt;
+            if (op.kind == HV_MEM_PAIR) writes |= 1u << op.rt2;
+            touched |= writes;
+            int first = (int)op.imm, last = first + (int)op.bytes - 1;
+            if (!loads || first < lo) lo = first;
+            if (!loads || last > hi) hi = last;
+            loads++;
+            body[n] = hv_field_set(w, 1, 6);
+        } else if (kind == HV_INSN_COPY && !is_fp_insn(w)) {
+            uint32_t fields = hv_gpr_fields(w);
+            if (!fields) return 0;
+            for (int f = 0; f < 4; f++)
+                if (fields & (1u << f)) touched |= 1u << hv_field_reg(w, f);
+            if (fields & HV_FIELD_RD) writes = 1u << (w & 31);
+        } else return 0;
+        if ((touched & reserved) || (writes & fixed)) return 0;
+        if (writes & (1u << addr)) addr_live = 0;
+    }
+    if (n == max || !loads) return 0;
+    for (unsigned j = 0; j <= n; j++) {
+        uint64_t pc = e->block_va + 4ull * j;
+        if (pc == e->m->stop_pc || pc == e->m->stop_pc2 || (pc & ~4095ull) != e->page) return 0;
+    }
+    lo += (int)(step << scale);
+    hi += (int)((bound - 1) << scale);
+    if (hi - lo >= (1 << HV_TLB_PAGE_BITS)) return 0;
+
+    uint32_t miss[5], exits[LANES];
+    unsigned guards = 0;
+    /* Unsigned index < bound. Eliminate the second check for a power of
+       two. The first check makes the sign test exact for other bounds.
+       Neither the range proof nor the mapping checks change NZCV. */
+    unsigned bits = 32u - __builtin_clz(bound - 1);
+    put(e, UBFM_X(6, index, bits, 63));
+    miss[guards++] = e->n;
+    put(e, CBNZ_X(6));
+    if (bound & (bound - 1)) {
+        put_add_imm(e, 6, index, -(int)bound);
+        miss[guards++] = e->n;
+        put(e, 0xb6f80006u); /* tbz x6, #63, miss */
+    }
+    int table = !(e->flags & HV_BLOCK_EL1) ? 0 : (e->flags & HV_BLOCK_PAN) ? 2 : 1;
+    for (int k = 0; k < 2; k++) {
+        put_add_imm(e, 6, base, k ? hi : lo);
+        uint32_t off = put_tlb_slot(e, 7, 6, table);
+        put(e, LDR_X(15, 7, off));
+        put(e, LDR_X(7, 7, off + 24));
+        put(e, UBFM_X(6, 6, HV_TLB_PAGE_BITS, 63));
+        put_add_imm(e, 15, 15, HV_TLB_ADJ);
+        put(e, SUB_X(15, 15, 6) | HV_TLB_PAGE_BITS << 10);
+        miss[guards++] = e->n;
+        put(e, CBNZ_X(15));
+        if (!k) put(e, STR_X(7, 28, HV_CPU_GADDEND));
+    }
+    put(e, LDR_X(6, 28, HV_CPU_GADDEND));
+    put(e, SUB_X(6, 6, 7));
+    miss[guards++] = e->n;
+    put(e, CBNZ_X(6));
+    put(e, ADD_LSL(7, base, 7, 0));
+    int live15 = (touched & (1u << 15)) != 0;
+    if (live15) put(e, LDR_X(15, 28, HV_CPU_X(15)));
+
+    uint32_t header = e->n;
+    put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 6);
+    uint32_t poll = e->n;
+    put(e, 0x35000006u); /* cbnz w6, suspend */
+    for (unsigned lane = 0; lane < LANES; lane++) {
+        uint32_t start = e->n;
+        put(e, body[0]);
+        put(e, body[1]);
+        exits[lane] = e->n;
+        put(e, body[2]);
+        put(e, body[3]);
+        put(e, ADD_LSL(6, 7, index, scale));
+        for (unsigned j = 4; j < n; j++) put(e, body[j]);
+        /* All continues and the final B in a lane lead to the next lane
+           or to the shared interrupt check, at most 128 guest words. */
+        for (uint32_t todo = back; todo; todo &= todo - 1)
+            plink(e, start + 1 + __builtin_ctz(todo), 0, lane + 1 < LANES ? e->n : header, 0);
+    }
+    put(e, B_OP);
+    plink(e, e->n - 1, 0, header, 0);
+    for (unsigned k = 0; k < LANES; k++) link_here(e, exits[k], 0);
+    if (live15) put(e, STR_X(15, 28, HV_CPU_X(15)));
+    e->cur_pc = e->block_va + 8;
+    put_branch_exit(e, e->cur_pc + (uint64_t)sext(body[2] >> 5, 19) * 4, 1);
+    e->cur_pc = e->block_va;
+    cold_on(e);
+    link_here(e, poll, 0);
+    if (live15) put(e, STR_X(15, 28, HV_CPU_X(15)));
+    put_exit(e, e->block_va);
+    cold_off(e);
+    for (unsigned k = 0; k < guards; k++) link_here(e, miss[k], 0);
+    return 1;
+}

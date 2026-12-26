@@ -6,9 +6,9 @@
 
 #include "machine.h"
 
-/* GICv3 with one security state (DS=1), no LPIs or ITS: the distributor, one
-   redistributor per CPU, and each CPU's ICC_* system registers. INTIDs 0-15
-   are SGIs, 16-31 PPIs (both banked per CPU), 32 and up SPIs. */
+/* GICv3 with one security state (DS=1), a distributor, one redistributor per
+   CPU, ICC_* system registers and optional ITS. INTIDs 0-15 are SGIs,
+   16-31 PPIs (both banked per CPU), 32-287 SPIs and 8192-12287 LPIs. */
 #define HV_GIC_NUM_IRQS (256 + 32) /* vmapple / virt: 256 SPIs */
 #define HV_GIC_LPI_BASE 8192
 #define HV_GIC_MAX_LPIS 4096
@@ -28,6 +28,7 @@ typedef struct HvGicCpu {
     uint64_t propbaser;          /* GICR_PROPBASER */
     uint64_t pendbaser;          /* GICR_PENDBASER */
     uint64_t lpi_pending[HV_GIC_MAX_LPIS / 64];
+    uint64_t lpi_words;          /* one bit per nonempty word in lpi_pending */
     uint64_t pmr, bpr0, bpr1, icc_ctlr, igrpen0, igrpen1, sre;
     uint64_t ap0r, ap1r;         /* active priority bits, one per priority level >> 3 */
     HvGicActive stack[32];       /* acknowledged, not yet priority-dropped */
@@ -50,6 +51,9 @@ typedef struct HvGic {
     uint64_t route[HV_GIC_NUM_IRQS];
     uint64_t spi_on[(HV_GIC_NUM_IRQS + 63) / 64]; /* SPIs that may be enabled (a superset: hppi checks each) */
     HvGicCpu cpu[HV_MAX_CPUS];
+#ifdef HV_GIC_ORACLE
+    uint64_t oracle_scans, oracle_full_scans;
+#endif
 } HvGic;
 
 HvGic *hv_gicv3_create(HvMachine *m, uint64_t dist_pa, uint64_t redist_pa);

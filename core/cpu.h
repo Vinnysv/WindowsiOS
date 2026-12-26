@@ -19,6 +19,14 @@ typedef struct HvTlbEntry {
     int64_t addend;
 } HvTlbEntry;
 
+/* Read-only projection of an EL0 TLB entry. The translator can fetch eight
+   adjacent pages' translations per 128-byte line, including their addends. */
+#define HV_DENSE_READ_LAYOUT 1
+typedef struct HvTlbRead {
+    uint64_t read_tag;
+    int64_t addend;
+} HvTlbRead;
+
 /* exec_tag is the page's VA and its addend in one word: a block chained across pages checks
    the mapping is what it was with one comparison. Given the addend it gives the VA back. */
 static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
@@ -98,7 +106,10 @@ typedef struct HvCpu {
     /* 0x580: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing.
        [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
-    HvTlbEntry tlb[HV_TLB_SIZE * 4] __attribute__((aligned(128))); /* four tables; where an entry is: hv_tlb_code */
+    union {
+        HvTlbEntry tlb[HV_TLB_SIZE * 4]; /* canonical entries, indexed by hv_tlb_code */
+        HvTlbRead tlb_read[HV_TLB_SIZE]; /* optional leading half-table in table-major mode */
+    } __attribute__((aligned(128)));
     /* Each flags value's return table: {tag, host address} of the code after a call, by the
        return address's low bits (see put_call). At a multiple of 4 KB from the HvCpu, as the
        translated code adds it with one ADD. */
@@ -232,6 +243,9 @@ _Static_assert(offsetof(HvCpu, fpsr) == HV_CPU_FPSR, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, helper_routine) == HV_CPU_HELPER, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, helper_ret) == HV_CPU_HELPER_RET, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, tlb) == HV_CPU_TLB, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, tlb_read) == HV_CPU_TLB && sizeof(HvTlbRead) == 16 &&
+               sizeof(HvTlbEntry) == 32, "TLB addressing in the translator");
+_Static_assert(3 * HV_TLB_SIZE + HV_TLB_SIZE / 2 < UINT16_MAX, "TLB write hints store index + 1");
 _Static_assert(offsetof(HvCpu, ret_salt) == HV_CPU_RET_SALT, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ttbr0_el1) == HV_CPU_TTBR0_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, ttbr1_el1) == HV_CPU_TTBR1_EL1, "HvCpu layout");
@@ -293,8 +307,13 @@ static inline int hv_tlb_table(const HvCpu *cpu, int el) {
    the line holds those of four neighbouring pages. Changed only during a stop-the-world flush, which empties every TLB
    (dispatch.c), and translated code is emitted for the layout in force (put_tlb_slot). */
 extern int hv_tlb_tmajor;
+extern int hv_tlb_dense; /* fixed at machine startup, HV_DENSE_READ */
+static inline int hv_dense_reads(void) { return hv_tlb_dense && hv_tlb_tmajor; }
+/* In dense mode table zero starts after the read plane. The same index is used
+   in generated code, user/kernel fill logs, write hints and the ASID stashes. */
 static inline uint32_t hv_tlb_code(uint32_t slot, int table) {
-    return hv_tlb_tmajor ? (uint32_t)table << HV_TLB_BITS | slot : slot << 2 | (uint32_t)table;
+    if (!hv_tlb_tmajor) return slot << 2 | (uint32_t)table;
+    return ((uint32_t)table << HV_TLB_BITS) + slot + (hv_tlb_dense ? HV_TLB_SIZE / 2 : 0);
 }
 static inline HvTlbEntry *hv_tlb_ent(HvCpu *cpu, uint32_t slot, int table) { return &cpu->tlb[hv_tlb_code(slot, table)]; }
 

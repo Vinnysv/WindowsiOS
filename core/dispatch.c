@@ -15,14 +15,94 @@
 #include "sysreg.h"
 #include "translate.h"
 
-void hv_flush_blocks(HvMachine *m) {
+/* Use pages as admission units so adjacent translated blocks tend to
+   share a lifetime. A collision can change placement, never hit the
+   translation cache. Lookup still checks VA, PA, flags and page_gen. */
+static uint32_t bank_page(const HvBlock *b) {
+    uint64_t x = (b->pa >> HV_TLB_PAGE_BITS) * 0x9e3779b97f4a7c15ull;
+    x ^= (b->va >> HV_TLB_PAGE_BITS) + b->flags * 0xc2b2ae3d27d4eb4full;
+    return (uint32_t)((x * 0x94d049bb133111ebull) >> 44);
+}
+
+static int bank_admit(HvMachine *m, const HvBlock *b) {
+    if (!m->bank_age || __atomic_load_n(&m->bank_closed, __ATOMIC_RELAXED)) return 0;
+    uint32_t key = bank_page(b);
+    return (m->bank_history[key >> 6] >> (key & 63)) & 1;
+}
+
+/* Every CPU is parked and tr_mu is held. No code moves, and no embedded
+   slot changes address. Remove data-only links from long-lived code to
+   recyclable code. All direct links from the retained bank stay inside
+   that bank by construction (hv_bank_can_patch). */
+static void bank_prune_links(HvMachine *m) {
+    uint32_t end = m->bank_next_slot < m->max_slots ? m->bank_next_slot : m->max_slots;
+    for (uint32_t i = m->bank_first_slot; i < end; i++) {
+        if (m->slots[i] && m->slots[i] < (uintptr_t)m->bank_jit.base) {
+            m->slots[i] = 0;
+            m->slot_xpa[i] = 0;
+        }
+    }
+    /* Cross-page links into the surviving bank remain subject to page
+       invalidation. The incoming-link list must only name live slots. */
+    uint32_t n = 0;
+    for (uint32_t i = 0; i < m->nxchained; i++) {
+        uint32_t slot = m->xchained[i];
+        if (slot >= m->bank_first_slot && m->slot_xpa[slot]) m->xchained[n++] = slot;
+    }
+    m->nxchained = n;
+}
+
+static void bank_collect(HvMachine *m) {
+    /* Retire the entire protected generation periodically so stale pages
+       cannot occupy it forever. Never leave too little block metadata for
+       the recyclable bank, including workloads with tiny translated blocks. */
+    int keep = m->bank_age && m->bank_age < 8;
+    m->bank_first_slot = m->max_slots - m->max_slots / 4;
+    m->jit.limit = (size_t)(m->bank_jit.base - m->jit.base);
+    memset(m->bank_history, 0, sizeof m->bank_history);
+    int n = 0;
+    for (int i = 0; i < m->nblocks; i++) {
+        const HvBlock *b = &m->blocks[i];
+        if (__atomic_load_n(&b->ram->page_gen[b->pg], __ATOMIC_ACQUIRE) != b->gen) continue;
+        uint32_t key = bank_page(b);
+        m->bank_history[key >> 6] |= 1ull << (key & 63);
+        if (keep && b->bank) {
+            if (i != n) m->blocks[n] = *b;
+            n++;
+        }
+    }
+    if (!keep || !n || (uint32_t)n > m->max_blocks / 2) {
+        n = 0;
+        m->bank_age = 1;
+        m->bank_closed = 0;
+        m->bank_next_slot = m->bank_first_slot;
+        __atomic_store_n(&m->bank_jit.used, 0, __ATOMIC_RELAXED);
+        m->nxchained = 0;
+    } else {
+        m->bank_age++;
+        bank_prune_links(m);
+        for (int i = 0; i < n; i++) {
+            HvBlock *b = &m->blocks[i];
+            uint32_t h = hv_block_hash(b->va, b->pa, b->flags);
+            b->jit_gen = m->jit_gen;
+            b->next = m->hash[h];
+            m->hash[h] = b;
+        }
+    }
+    m->nblocks = n;
+    __atomic_fetch_add(&m->bank_retained, (uint64_t)n, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&m->bank_rotations, 1, __ATOMIC_RELAXED);
+}
+
+static void reset_blocks(HvMachine *m, int capacity) {
     /* Every other CPU is parked (stop_the_world): the one moment the TLB layout can change. */
     if ((hv_knob[HV_K_TLBT] != 0) != hv_tlb_tmajor) {
+        capacity = 0;
         hv_tlb_tmajor = hv_knob[HV_K_TLBT] != 0;
         for (int i = 0; i < m->ncpus; i++)
             if (m->cpus[i]) hv_tlb_flush(m->cpus[i]);
     }
-    m->stats.block_flushes++;
+    __atomic_fetch_add(&m->stats.block_flushes, 1, __ATOMIC_RELAXED);
     __atomic_add_fetch(&m->jit_gen, 1, __ATOMIC_SEQ_CST);
     for (int i = 0; i < m->ncpus; i++)
         if (m->cpus[i]) {
@@ -32,10 +112,18 @@ void hv_flush_blocks(HvMachine *m) {
             memset(m->percpu[i].jc, 0, sizeof m->percpu[i].jc);
         }
     memset(m->hash, 0, sizeof m->hash);
-    m->nblocks = 0;
     m->nslots = 0;
+    __atomic_store_n(&m->jit.used, 0, __ATOMIC_RELAXED);
+    if (capacity && m->bank_jit.capacity && !hv_knob[HV_K_JITCAP] &&
+        !m->trace && !m->slow_mem && !m->stop_hook && !m->prof && !m->gen_checks && m->chain) {
+        bank_collect(m);
+        return;
+    }
+    m->nblocks = 0;
     m->nxchained = 0;
-    hv_jit_reset(&m->jit);
+    m->bank_age = m->bank_closed = 0;
+    m->bank_first_slot = m->bank_next_slot = m->max_slots;
+    __atomic_store_n(&m->bank_jit.used, 0, __ATOMIC_RELAXED);
     m->jit.limit = hv_knob[HV_K_JITCAP] > 0 ? ((size_t)hv_knob[HV_K_JITCAP] << 20) / sizeof(uint32_t) : 0; /* MB of it to use (testing) */
     /* HV_JIT_POISON: nothing old is left to run, so a stale pointer faults where it is used. */
     static int poison = -1;
@@ -51,6 +139,10 @@ void hv_flush_blocks(HvMachine *m) {
         }
         hv_jit_finish(&m->jit, m->jit.base, m->jit.capacity);
     }
+}
+
+void hv_flush_blocks(HvMachine *m) {
+    reset_blocks(m, 0);
 }
 
 /* Parked: not running guest code, nor using its TLB, so other CPUs need not
@@ -130,10 +222,14 @@ static int cache_reset_pending(HvMachine *m) {
 /* Called with tr_mu held. Other vCPUs may exhaust the same region before
    they park. One reset covers every translation from that region. */
 static HvBlock *request_cache_reset(HvMachine *m, int full) {
-    int requested = !cache_reset_pending(m);
-    if (requested) {
-        if (full) m->stats.flush_full++;
-        __atomic_store_n(&m->flush_pending, 1, __ATOMIC_SEQ_CST);
+    int requested = 0;
+    if (!full) {
+        /* A real invalidation must upgrade a capacity-only collection. */
+        requested = __atomic_exchange_n(&m->flush_pending, 1, __ATOMIC_SEQ_CST) == 0;
+    } else if (!__atomic_load_n(&m->stw_active, __ATOMIC_SEQ_CST)) {
+        int expected = 0;
+        requested = __atomic_compare_exchange_n(&m->flush_pending, &expected, 2, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+        if (requested) __atomic_fetch_add(&m->stats.flush_full, 1, __ATOMIC_RELAXED);
     }
     pthread_mutex_unlock(&m->tr_mu);
     if (requested) hv_machine_kick_all(m);
@@ -170,7 +266,9 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     }
     /* Translate without the lock, into this thread's buffer... */
     HvBlock nb = {.va = va, .pa = pa, .flags = flags, .gen = gen, .ram = ram, .pg = pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)};
+    nb.bank = bank_admit(m, &nb);
     uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
+retry_placement:
     if (hv_translate_emit(m, &nb, code, avail) != 0) {
         pthread_mutex_lock(&m->tr_mu);
         return request_cache_reset(m, 0);
@@ -180,8 +278,16 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
         m->stats.translated_insns += nb.ninsns;
     }
     /* ...and place it in the region (space is reserved atomically, so no lock either)... */
-    size_t used0 = m->jit.used;
-    if (hv_translate_place(m, &nb) != 0) { /* JIT region full: start over */
+    size_t used0 = m->stats_interval ? hv_jit_total_used(m) : 0;
+    if (hv_translate_place(m, &nb) != 0) {
+        /* A failed placement has not published any code. Start emission
+           over to get new slots rather than mixing the banks' lifetimes. */
+        if (nb.bank) {
+            __atomic_store_n(&m->bank_closed, 1, __ATOMIC_RELAXED);
+            nb.bank = 0;
+            if (m->stats_interval) t0 = mach_absolute_time();
+            goto retry_placement;
+        }
         pthread_mutex_lock(&m->tr_mu);
         return request_cache_reset(m, 1);
     }
@@ -212,7 +318,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
     *b = nb;
     m->stats.translations++;
     if (m->stats_interval) {
-        m->stats.translated_words += m->jit.used - used0;
+        m->stats.translated_words += hv_jit_total_used(m) - used0;
         static uint64_t seen_va[1 << 18], seen_vapa[1 << 18]; /* was this code translated before? (hashed, so approximate) */
         uint32_t hv = (uint32_t)(((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull >> 40);
         uint32_t hp = (uint32_t)((((va >> 2) ^ flags) * 0x9e3779b97f4a7c15ull ^ pa * 0xc2b2ae3d27d4eb4full) >> 40);
@@ -512,7 +618,7 @@ static int wait_for_interrupt(HvCpu *cpu) {
     unpark(cpu);
     hv_big_lock(m);
     m->stats.wfi++;
-    m->stats.wfi_ticks += mach_absolute_time() - t0;
+    __atomic_fetch_add(&m->stats.wfi_ticks, mach_absolute_time() - t0, __ATOMIC_RELAXED);
     m->tick(m, cpu);
     return 0;
 }
@@ -623,7 +729,7 @@ static void print_stats(HvCpu *cpu, int force) {
             RATE(helper[HV_OP_MRS]) / 1e3, RATE(helper[HV_OP_MSR]) / 1e3, RATE(helper[HV_OP_SYS]) / 1e3,
             RATE(exceptions), RATE(interrupts), RATE(tlb_flushes), RATE(fetch_walks) / 1e3, RATE(wfi),
             100.0 * (double)(s->wfi_ticks - last.wfi_ticks) / (double)(now - last_t), RATE(block_flushes), RATE(flush_smc),
-            RATE(flush_ic), RATE(flush_full), m->nblocks, (double)m->jit.used * 4 / (1 << 20), (unsigned long long)s->flush_full, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
+            RATE(flush_ic), RATE(flush_full), m->nblocks, (double)hv_jit_total_used(m) * 4 / (1 << 20), (unsigned long long)s->flush_full, RATE(chained), RATE(ijc_fills) / 1e3, RATE(ijc_resets), cpu->el,
             (unsigned long long)cpu->pc);
     {
         double tot = 0;
@@ -778,7 +884,7 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         m->slot_xpa[idx] = page_pa | 1;
         m->xchained[m->nxchained++] = idx;
         __atomic_store_n(slot, (uint64_t)(uintptr_t)b->code, __ATOMIC_RELEASE);
-        uint32_t *site = m->slot_site[idx];
+        uint32_t *site = hv_bank_can_patch(m, idx, b->code) ? m->slot_site[idx] : NULL;
         int64_t off = site ? b->code - site : 0;
         if (site && off >= -(1 << 25) && off < (1 << 25)) {
             uint32_t insn = 0x14000000u | (uint32_t)(off & 0x3ffffff);
@@ -791,6 +897,10 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         return;
     }
     __atomic_store_n(slot, (uint64_t)(uintptr_t)b->code, __ATOMIC_RELEASE);
+    if (!hv_bank_can_patch(m, idx, b->code)) {
+        m->stats.chained++;
+        return;
+    }
     /* And the stub's B, when the target is in its range: a direct branch, no load. */
     uint32_t *site = m->slot_site[slot - m->slots];
     int64_t off = site ? b->code - site : 0;
@@ -837,7 +947,7 @@ static void wait_while_off(HvCpu *cpu) {
     hv_big_lock(m);
 }
 
-/* Dropping every translation: the CPU that finds a flush pending waits until
+/* Recycling translations: the CPU that finds a flush pending waits until
    all the others have parked (at this barrier, asleep or off), flushes, and
    lets them go. Nobody holds a lock while waiting here. */
 static void stop_the_world(HvCpu *cpu) {
@@ -845,7 +955,8 @@ static void stop_the_world(HvCpu *cpu) {
     pthread_mutex_lock(&m->stw_mu);
     if (__atomic_load_n(&m->flush_pending, __ATOMIC_SEQ_CST) && !m->stw_active) {
         __atomic_store_n(&m->stw_active, 1, __ATOMIC_SEQ_CST);
-        __atomic_store_n(&m->flush_pending, 0, __ATOMIC_SEQ_CST);
+        /* Keep the reason pending until all CPUs park. Any hard request
+           made while the barrier closes takes priority over recycling. */
         pthread_mutex_unlock(&m->stw_mu);
         hv_machine_kick_all(m);
         for (uint32_t spins = 0;; spins++) {
@@ -858,7 +969,8 @@ static void stop_the_world(HvCpu *cpu) {
         }
         if (m->gen_checks) for (int i = 0; i < m->ncpus; i++) if (m->cpus[i] && m->cpus[i] != cpu && m->cpus[i]->pc_state->active) fprintf(stderr, "hengevm: flush while cpu %d is active\n", i);
         pthread_mutex_lock(&m->tr_mu);
-        hv_flush_blocks(m);
+        int reason = __atomic_exchange_n(&m->flush_pending, 0, __ATOMIC_SEQ_CST);
+        reset_blocks(m, reason == 2);
         pthread_mutex_unlock(&m->tr_mu);
         pthread_mutex_lock(&m->stw_mu);
         __atomic_store_n(&m->stw_active, 0, __ATOMIC_SEQ_CST);

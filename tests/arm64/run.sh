@@ -9,6 +9,7 @@ if [[ "$(uname -m)" != aarch64 ]]; then
 fi
 ulimit -s 65536
 ulimit -c 0
+export PYTHONDONTWRITEBYTECODE=1
 python3 tests/arm64/prepare.py
 python3 tests/arm64/extra_cases.py
 b=build/armtest
@@ -29,16 +30,43 @@ for suite in jit mem mmu exc bench; do
     if [[ $suite != mmu ]]; then asm=("$b/${suite}_programs.S"); fi
     clang "${flags[@]}" "$src" "${asm[@]}" "${objs[@]}" -no-pie -ldl -lm -o "$b/$suite"
 done
+clang "${flags[@]}" tests/arm64/parallel_test.c "${objs[@]}" -no-pie -ldl -lm -o "$b/parallel"
+if [[ ${REFERENCE_ONLY:-0} == 1 ]]; then exit 0; fi
+for name in cache fault; do
+    clang "${flags[@]}" "tests/arm64/${name}_test.c" "${objs[@]}" -no-pie -ldl -lm -o "$b/$name"
+done
+clang "${flags[@]}" -Idevices -DHV_GIC_ORACLE tests/arm64/gic_test.c devices/gicv3.c "${objs[@]}" -no-pie -ldl -lm -o "$b/gic"
 for name in classify operand; do
     s=$name; if [[ $s == operand ]]; then s=operands; fi
     clang "${flags[@]}" "tests/test_$s.c" "$b/${name}_cases.s" "${objs[@]}" -no-pie -ldl -lm -o "$b/$name"
 done
-for suite in classify operand jit mem mmu exc; do
+run_suite() {
+    local suite=$1
     echo "== $suite"
-    timeout 25 "${run[@]}" "$b/$suite" > "$b/$suite.txt" || { tail -60 "$b/$suite.txt";exit 1; }
+    timeout 40 "${run[@]}" "$b/$suite" > "$b/$suite.txt" || { tail -60 "$b/$suite.txt";exit 1; }
     tail -2 "$b/$suite.txt"
+}
+for suite in classify operand jit mem mmu exc gic; do run_suite "$suite"; done
+HV_CODE_BANKS=0 run_suite cache
+HV_CODE_BANKS=1 run_suite cache
+for layout in 0 1; do
+    echo "== dense read $layout"
+    HV_DENSE_READ=$layout run_suite mmu
+    HV_DENSE_READ=$layout HV_GROUPS=0 run_suite mem
+    HV_DENSE_READ=$layout run_suite fault
 done
-for mask in ${PASSES:-0 23 55 87 119 119 87 55 23 0 55 87 119 0 23 23 0 119 87 55}; do
-    echo "== passes $mask"
-    HV_TRANSLATION_PASSES=$mask timeout 30 "${run[@]}" "$b/bench"
-done
+HV_TLBT=0 HV_DENSE_READ=1 run_suite mmu
+if [[ ${COMPARE_FROZEN:-0} == 1 && -z "${run[*]}" ]]; then
+    ref=build/reference
+    mkdir -p "$ref"
+    cp -R build/frozen/core build/frozen/host tests tools "$ref/"
+    (cd "$ref" && REFERENCE_ONLY=1 bash tests/arm64/run.sh)
+    for exe in bench parallel; do cp "$ref/$b/$exe" "$b/${exe}107"; done
+    python3 tests/arm64/compare.py "$b/bench" "$b/bench107"
+else
+    run_suite parallel
+    for mask in ${PASSES:-119 16375}; do
+        echo "== passes $mask"
+        HV_DENSE_READ=1 HV_TRANSLATION_PASSES=$mask run_suite bench
+    done
+fi

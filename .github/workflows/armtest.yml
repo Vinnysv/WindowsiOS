@@ -2,7 +2,7 @@ name: ARM64 translator checks
 on:
   push:
     branches: [cpu-scaling]
-    paths: ['.github/workflows/armtest.yml', 'core/**', 'host/enter.S', 'tests/**', 'tools/bench/bench.cpp']
+    paths: ['.github/workflows/armtest.yml', 'core/**', 'host/enter.S', 'devices/gicv3.*', 'tests/**', 'tools/bench/bench.cpp']
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,5 +15,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Check out the build 107 engine for comparison
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 78ce318693dfacbbb29cf592a697e9657977a3bd
+          path: build/frozen
       - name: Run native comparisons and engine regressions
+        env:
+          COMPARE_FROZEN: '1'
         run: bash tests/arm64/run.sh

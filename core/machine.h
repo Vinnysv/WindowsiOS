@@ -34,7 +34,8 @@ typedef struct HvMmio {
 } HvMmio;
 
 typedef struct HvBlock {
-    uint32_t jit_gen; /* full flushes when it was made */
+    uint32_t jit_gen; /* cache generation in which this block is reachable */
+    uint32_t bank;    /* 1 if code and chain slots survive capacity collection */
     uint64_t va, pa;
     uint32_t flags;      /* HV_BLOCK_* state the translation depends on */
     uint32_t ninsns;
@@ -203,11 +204,21 @@ typedef struct HvMachine {
     int nmmio;
 
     HvJitRegion jit;
+    uint64_t jit_cookie; /* identifies this machine lifetime to thread-local allocators */
+    /* The upper quarter is a non-owning view of jit. On the first capacity
+       collection the two allocators split both code space and exit slots.
+       The page sketch is only an admission hint, never a lookup or validity
+       check. Written while all vCPUs are parked, then immutable until reset. */
+    HvJitRegion bank_jit;
+    uint64_t bank_history[1u << 14]; /* 2^20 bits */
+    uint32_t bank_first_slot, bank_next_slot;
+    uint32_t bank_age, bank_closed;
+    uint64_t bank_rotations, bank_retained;
     HvBlock *hash[HV_BLOCK_HASH];
     HvBlock *blocks;
     int nblocks;
     uint32_t max_blocks, max_slots; /* sized from the JIT region (machine.c) */
-    int flush_pending;   /* set by helpers; the dispatcher flushes once the block has left */
+    int flush_pending;   /* 1: hard flush, 2: capacity only. Hard requests take priority. */
 
     void *gic;
     /* Devices: called between blocks every so often and while the CPU waits.
@@ -221,7 +232,7 @@ typedef struct HvMachine {
     uint64_t stop_pc;    /* tests: leave the dispatcher when pc reaches this */
     void (*stop_hook)(HvCpu *cpu); /* debugging: call this there instead of leaving */
     uint64_t stop_pc2;   /* debugging: a second such place */
-    uint32_t jit_gen;    /* full flushes so far, as blocks see them (HV_JIT_POISON checks) */
+    uint32_t jit_gen;    /* hard flushes and capacity collections, also expires allocation chunks */
     int gen_checks;
     int trace;           /* print every block entered */
     int log;             /* 1: unknown sysregs, undefined instructions, unmapped accesses; 2: also every exception */
@@ -267,6 +278,21 @@ typedef struct HvMachine {
     uint64_t *prof;
     uint32_t prof_head, prof_tail;
 } HvMachine;
+
+/* Only a data slot may lead out of the retained bank. Its address is fixed
+   for the lifetime of the machine, and its value can be cleared on recycle
+   without having to find or repatch conditional and unconditional branches. */
+static inline int hv_bank_can_patch(const HvMachine *m, uint32_t slot, const uint32_t *target) {
+    return slot < m->bank_first_slot || target >= m->bank_jit.base;
+}
+
+static inline size_t hv_jit_total_used(HvMachine *m) {
+    size_t used = __atomic_load_n(&m->jit.used, __ATOMIC_RELAXED);
+    size_t retained = __atomic_load_n(&m->bank_jit.used, __ATOMIC_RELAXED);
+    /* A failed reservation still increments used before the collection. */
+    if (retained > m->bank_jit.capacity) retained = m->bank_jit.capacity;
+    return used + retained > m->jit.capacity ? m->jit.capacity : used + retained;
+}
 
 static inline uint32_t hv_block_hash(uint64_t va, uint64_t pa, uint32_t flags) {
     uint64_t h = (va >> 2) ^ (pa >> 2) * 0x9e3779b97f4a7c15ull ^ flags;

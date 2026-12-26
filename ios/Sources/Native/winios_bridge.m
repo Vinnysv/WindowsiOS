@@ -594,9 +594,9 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     [self stopDiagTimer];
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, _diagQueue);
     dispatch_source_set_timer(timer,
-                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
-                              8ull * NSEC_PER_SEC,
-                              1ull * NSEC_PER_SEC);
+                              dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1 * NSEC_PER_SEC)),
+                              2ull * NSEC_PER_SEC,
+                              250ull * NSEC_PER_MSEC);
     __weak typeof(self) weakSelf = self;
     dispatch_source_set_event_handler(timer, ^{
         typeof(self) strongSelf = weakSelf;
@@ -615,15 +615,18 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 }
 
 - (void)onDiagTickBackground {
-    _diagTickCount++;
+    uint64_t tick = _diagTickCount++;
     [self writeDiagnosticsSnapshot];
+    // Keep UI notifications and costly work on the original 5s, 13s, ... schedule.
+    if ((tick % 4u) != 2u) return;
+    uint64_t diagTick = 1u + tick / 4u;
     if (_vmRunning) {
-        if ((_diagTickCount % 4u) == 0u) {
+        if ((diagTick % 4u) == 0u) {
             hv_winvm_flush_disks();
         }
         NSProcessInfo *process = [NSProcessInfo processInfo];
         double uptime = CFAbsoluteTimeGetCurrent() - _bootStartTime;
-        BOOL captureBootScreen = !_displaySuspended && uptime <= 240.0 && (_diagTickCount % 4u) == 1u &&
+        BOOL captureBootScreen = !_displaySuspended && uptime <= 240.0 && (diagTick % 4u) == 1u &&
             process.thermalState < NSProcessInfoThermalStateSerious && !process.lowPowerModeEnabled;
         if (captureBootScreen || getenv("WINIOS_ALWAYS_SCREENSHOT") != NULL) {
             NSString *docs = [self documentsPath];
@@ -642,16 +645,19 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     NSString *statusFile = [docs stringByAppendingPathComponent:@"boot_status.txt"];
     BOOL running = _vmRunning;
     double uptime = running ? (CFAbsoluteTimeGetCurrent() - _bootStartTime) : 0.0;
-    uint32_t w = [self framebufferWidth], h = [self framebufferHeight];
+    uint32_t w = 0, h = 0;
+    if (running && hv_winvm_display_size(&w, &h) != 0) w = h = 0;
     uint64_t frames = [self presentedFrames];
 
     int kbdReady = 0, tabReady = 0;
     uint64_t usbDelivered = 0;
     uint64_t jitUsedBytes = 0, jitCapBytes = 0, jitFullFlushes = 0, wfiTicks = 0;
+    uint64_t bankRotations = 0, bankRetained = 0;
     double wfiIdlePct = _lastWfiIdlePct;
     if (running) {
         hv_winvm_usb_stats(&kbdReady, &tabReady, &usbDelivered);
-        hv_winvm_engine_stats(&jitUsedBytes, &jitCapBytes, &jitFullFlushes, &wfiTicks);
+        hv_winvm_engine_stats(&jitUsedBytes, &jitCapBytes, &jitFullFlushes, &wfiTicks,
+                              &bankRotations, &bankRetained);
         uint64_t nowMach = mach_absolute_time();
         if (_lastMachTicks > 0 && nowMach > _lastMachTicks && wfiTicks >= _lastWfiTicks && _configuredCPUs > 0) {
             double pct = 100.0 * (double)(wfiTicks - _lastWfiTicks) /
@@ -677,6 +683,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     BOOL lowPowerMode = process.lowPowerModeEnabled;
     NSString *txt = [NSString stringWithFormat:
         @"vm_running: %@\n"
+        @"app_build: %@\n"
         @"vm_status: %@\n"
         @"jit_live: %@\n"
         @"jit_status: %@\n"
@@ -687,6 +694,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"jit_used_mb: %.1f\n"
         @"jit_cap_mb: %.0f\n"
         @"jit_full_flushes: %llu\n"
+        @"jit_bank_rotations: %llu\n"
+        @"jit_bank_retained: %llu\n"
         @"wfi_idle_pct: %.1f\n"
         @"thermal_state: %ld\n"
         @"low_power_mode: %d\n"
@@ -702,6 +711,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"hinge_angle_deg: %.1f\n"
         @"screen_pts: %.0fx%.0f @%.0fx\n",
         running ? @"true" : @"false",
+        [[NSBundle mainBundle] objectForInfoDictionaryKey:@"CFBundleVersion"] ?: @"",
         _vmStatus ?: @"",
         self.isJITLive ? @"true" : @"false",
         self.jitStatusText ?: @"",
@@ -712,6 +722,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         (double)jitUsedBytes / (1024.0 * 1024.0),
         (double)jitCapBytes / (1024.0 * 1024.0),
         jitFullFlushes,
+        bankRotations,
+        bankRetained,
         wfiIdlePct,
         (long)thermalState,
         lowPowerMode,

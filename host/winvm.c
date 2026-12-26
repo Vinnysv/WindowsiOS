@@ -332,7 +332,7 @@ int hv_winvm_run_cpu0(void) {
                 pthread_mutex_unlock(&board.fb->mu);
             }
             hv_winvirt_reset_cpu(&board);
-            m.flush_pending = 1;
+            __atomic_store_n(&m.flush_pending, 1, __ATOMIC_SEQ_CST);
             spawn_secondaries();
             continue;
         }
@@ -439,9 +439,12 @@ void hv_winvm_usb_stats(int *kbd_ready, int *tab_ready, uint64_t *delivered) {
 }
 
 void hv_winvm_engine_stats(uint64_t *jit_used_bytes, uint64_t *jit_cap_bytes,
-                           uint64_t *jit_full_flushes, uint64_t *wfi_ticks) {
-    if (jit_used_bytes) *jit_used_bytes = (uint64_t)m.jit.used * 4ull;
+                           uint64_t *jit_full_flushes, uint64_t *wfi_ticks,
+                           uint64_t *bank_rotations, uint64_t *bank_retained) {
+    if (jit_used_bytes) *jit_used_bytes = (uint64_t)hv_jit_total_used(&m) * 4ull;
     if (jit_cap_bytes) *jit_cap_bytes = (uint64_t)m.jit.capacity * 4ull;
-    if (jit_full_flushes) *jit_full_flushes = m.stats.flush_full;
-    if (wfi_ticks) *wfi_ticks = m.stats.wfi_ticks;
+    if (jit_full_flushes) *jit_full_flushes = __atomic_load_n(&m.stats.flush_full, __ATOMIC_RELAXED);
+    if (wfi_ticks) *wfi_ticks = __atomic_load_n(&m.stats.wfi_ticks, __ATOMIC_RELAXED);
+    if (bank_rotations) *bank_rotations = __atomic_load_n(&m.bank_rotations, __ATOMIC_RELAXED);
+    if (bank_retained) *bank_retained = __atomic_load_n(&m.bank_retained, __ATOMIC_RELAXED);
 }
