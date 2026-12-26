@@ -88,6 +88,11 @@ struct LocalExternalDisplayRegistration: UIViewControllerRepresentable {
     }
 
     final class RegistrationController: UIViewController {
+        override var prefersPointerLocked: Bool {
+            WinIOSBridge.shared.isVMRunning && WinIOSBridge.shared.hasExternalDisplay &&
+            WinIOSBridge.shared.usesExternalDisplay &&
+            (UserDefaults.standard.object(forKey: "windows.dockInput") as? Bool ?? true)
+        }
         #if WINDOWSIOS_SDK26
         private var registration: AnyObject?
         #else

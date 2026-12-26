@@ -120,6 +120,13 @@ struct WindowsGuestView: View {
                                     safe: safe, overlaysDisplay: false)
                     }
                     .frame(width: width, height: height)
+                    .onContinuousHover { event in
+                        switch event {
+                        case .active(let point): dock.hover(point)
+                        case .ended: dock.hover(nil)
+                        @unknown default: dock.hover(nil)
+                        }
+                    }
                 } else if laptop {
                     laptopPanel(
                         height: lowerHeight, keyboardHeight: keyboardHeight, safe: safe, overlaysDisplay: landscape
@@ -363,6 +370,9 @@ struct WindowsGuestView: View {
                 Button("Connection Details") { showDockReport = true }
             }
             if vm.hasExternalDisplay {
+                Button("Match Monitor Resolution", systemImage: "display") {
+                    WinIOSBridge.shared.requestMonitorMode()
+                }.disabled(!vm.usesExternalDisplay)
                 Toggle("Use External Display", isOn: Binding(
                     get: { vm.usesExternalDisplay },
                     set: { WinIOSBridge.shared.usesExternalDisplay = $0 }

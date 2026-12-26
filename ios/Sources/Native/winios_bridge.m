@@ -75,6 +75,9 @@ static _Atomic uint32_t active_output_size;
     NSArray<NSNumber *> *_controllerButtons;
     float _controllerDeadZone;
     uint64_t _diagTickCount;
+    uint32_t _lastRequestedMode;
+    unsigned _resolutionAttempts;
+    double _nextModeNotify;
     uint64_t _lastMachTicks;
     uint64_t _lastWfiTicks;
     double _lastWfiIdlePct;
@@ -406,8 +409,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     uint32_t mode=atomic_load(&active_output_size);
     NSString *output=mode ? [NSString stringWithFormat:@"%u × %u",mode>>16,mode&65535] : @"Phone or system mirror";
     NSString *delay=totals[1] ? [NSString stringWithFormat:@"%.2f ms average",totals[2]/(1000.0*totals[1])] : @"No samples";
-    return [NSString stringWithFormat:@"Windows  %u × %u\nOutput  %@\nUSB keyboard  %@\nUSB mouse  %@\nMouse reports  %llu\nUSB queue  %@",
-        self.framebufferWidth,self.framebufferHeight,output,self.usbKeyboardReady ? @"Ready" : @"Waiting",
+    return [NSString stringWithFormat:@"Windows  %u × %u\nOutput  %@\nMode notices / replies  %u / %u\nUSB keyboard  %@\nUSB mouse  %@\nMouse reports  %llu\nUSB queue  %@",
+        self.framebufferWidth,self.framebufferHeight,output,hv_virtio_gpu_mode_events(),hv_virtio_gpu_mode_acks(),self.usbKeyboardReady ? @"Ready" : @"Waiting",
         self.usbMouseReady ? @"Ready" : @"Waiting",totals[0],delay];
 }
 
@@ -486,6 +489,10 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 
 - (CAMetalLayer *)activeDisplayLayer {
     return (self.usesExternalDisplay ? _externalLayer : nil) ?: _pendingLayer;
+}
+
+- (void)requestMonitorMode {
+    if (_vmRunning && _wddmRequested && atomic_load(&active_output_size)) hv_virtio_gpu_retry_output();
 }
 
 - (void)applyDisplayLayer {
@@ -828,6 +835,24 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     NSProcessInfoThermalState thermalState = process.thermalState;
     BOOL lowPowerMode = process.lowPowerModeEnabled;
     uint32_t screenMode = atomic_load(&active_output_size);
+    // The Windows resolution service listens only after interactive logon.
+    // A monitor connected before that point can miss the original event.
+    // Repeat a bounded number of times, only while the two sizes differ.
+    if (!running || !screenMode || screenMode!=_lastRequestedMode) {
+        _lastRequestedMode = running ? screenMode : 0;
+        _resolutionAttempts = 0;
+        _nextModeNotify = uptime + 4;
+    }
+    if (screenMode && running && wddmStatus>0 && wddmSubmits && hv3_has_frame() &&
+        !hv3_firmware_forced() && w && h) {
+        if (w==(screenMode>>16) && h==(screenMode&65535u)) {
+            _resolutionAttempts=6;
+        } else if (_resolutionAttempts<6 && uptime>=_nextModeNotify) {
+            hv_virtio_gpu_retry_output();
+            static const int backoff[]={6,10,15,20,30,60};
+            _nextModeNotify=uptime+backoff[_resolutionAttempts++];
+        }
+    }
     task_vm_info_data_t memory = {0};
     mach_msg_type_number_t memoryCount = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&memory, &memoryCount) != KERN_SUCCESS)
@@ -1019,10 +1044,11 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     // live. Retain the last connected display sample, only aggregate data.
     if (running && screenMode) {
         NSString *record=[NSString stringWithFormat:
-            @"build=%@\noutput=%ux%u\nguest=%ux%u\nlimit=%u\nmouse=%llu\nreports=%llu\ndelay_us=%llu\nlate=%llu\nshown=%llu\n",
+            @"build=%@\noutput=%ux%u\nguest=%ux%u\nlimit=%u\nmouse=%llu\nreports=%llu\ndelay_us=%llu\nlate=%llu\nshown=%llu\nnotices=%u\nacks=%u\n",
             [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"],
             screenMode>>16, screenMode&65535u,w,h,display_frame_limit(thermalState,lowPowerMode),
-            inputTimes[0],inputTimes[1],inputTimes[2],inputTimes[3],displayStats.direct_presented];
+            inputTimes[0],inputTimes[1],inputTimes[2],inputTimes[3],displayStats.direct_presented,
+            hv_virtio_gpu_mode_events(),hv_virtio_gpu_mode_acks()];
         [record writeToFile:[[self documentsPath] stringByAppendingPathComponent:@"dock_status.txt"]
                  atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }

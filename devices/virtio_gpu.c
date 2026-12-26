@@ -120,6 +120,13 @@ static int uses_3d(const HvGpu *gpu) {
 // One connector. The UIKit thread publishes only a size. Device changes
 // and the configuration IRQ run on the queue owner with dev_mu held.
 static uint32_t desired_mode;
+static uint32_t resend_output;
+static uint32_t mode_events,mode_acks;
+void hv_virtio_gpu_retry_output(void) {
+    __atomic_store_n(&resend_output,1,__ATOMIC_RELEASE);
+}
+uint32_t hv_virtio_gpu_mode_events(void) { return __atomic_load_n(&mode_events,__ATOMIC_RELAXED); }
+uint32_t hv_virtio_gpu_mode_acks(void) { return __atomic_load_n(&mode_acks,__ATOMIC_RELAXED); }
 void hv_virtio_gpu_set_output(unsigned width,unsigned height) {
     uint32_t mode=0;
     if (width>=640 && height>=480 && width<=HV_DISPLAY_MAX_WIDTH && height<=HV_DISPLAY_MAX_HEIGHT)
@@ -129,7 +136,10 @@ void hv_virtio_gpu_set_output(unsigned width,unsigned height) {
 static void make_edid(uint8_t edid[128], unsigned hz, uint32_t mode);
 
 static void clear_display_event(HvVirtio *v,uint32_t off,uint64_t val,unsigned size) {
-    if (off==4 && size && (val & 1u)) v->config[0]&=~1u;
+    if (off==4 && size && (val & 1u) && (v->config[0]&1u)) {
+        v->config[0]&=~1u;
+        __atomic_add_fetch(&mode_acks,1,__ATOMIC_RELAXED);
+    }
 }
 
 void hv_virtio_gpu_poll(HvVirtio *v) {
@@ -137,11 +147,14 @@ void hv_virtio_gpu_poll(HvVirtio *v) {
     HvGpu *gpu = v ? v->dev : NULL;
     if (gpu && gpu->renderer && gpu->status>0) {
         uint32_t next=__atomic_load_n(&desired_mode,__ATOMIC_ACQUIRE);
-        if (next!=gpu->mode) {
+        int resend=(v->status&4) && __atomic_load_n(&resend_output,__ATOMIC_ACQUIRE) &&
+                   __atomic_exchange_n(&resend_output,0,__ATOMIC_ACQ_REL);
+        if (next!=gpu->mode || (next && resend)) {
             gpu->mode=next;
             make_edid(gpu->edid,gpu->preferred_hz,next);
             ++v->config_gen;
             if (v->status & 4) {
+                __atomic_add_fetch(&mode_events,1,__ATOMIC_RELAXED);
                 v->config[0]|=1;
                 if (hv_pci_msix_enabled(&v->pci)) hv_pci_msix_notify(&v->pci,v->config_msix_vector);
                 else { v->isr|=2; hv_pci_set_intx(&v->pci,1); }
