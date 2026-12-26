@@ -55,7 +55,8 @@ static int init_rest(HvMachine *m) {
     /* The TLB layout (cpu.h): HV_TLBT from the environment here too, so the Mac tool and the tests can pick it. */
     hv_knob[HV_K_TLBT] = getenv("HV_TLBT") ? atoi(getenv("HV_TLBT")) : 1; /* table-major unless asked: 9-20% faster in 5 of 6 paired rounds of the mix */
     hv_tlb_tmajor = hv_knob[HV_K_TLBT] != 0;
-    hv_tlb_dense = getenv("HV_DENSE_READ") && atoi(getenv("HV_DENSE_READ")) != 0;
+    const char *dense = getenv("HV_DENSE_READ");
+    hv_tlb_dense = !dense || atoi(dense) != 0;
     /* 4 KB pages expose stack accesses in the last 15 bytes of every page (500K+/s on Windows):
        exact OOL recheck avoids trapping to C on every stack push/pop at page top. */
     hv_knob[HV_K_RECHECK] = getenv("HV_RECHECK") ? atoi(getenv("HV_RECHECK")) : 1;
@@ -69,7 +70,7 @@ static int init_rest(HvMachine *m) {
     m->jit_cookie = __atomic_add_fetch(&next_cookie, 1, __ATOMIC_RELAXED);
     m->bank_first_slot = m->max_slots;
     const char *banks = getenv("HV_CODE_BANKS");
-    if (banks && atoi(banks) && bytes >= (8u << 20) && !getenv("HV_JIT_POISON") && !getenv("HV_DUMP")) {
+    if ((!banks || atoi(banks)) && bytes >= (8u << 20) && !getenv("HV_JIT_POISON") && !getenv("HV_DUMP")) {
         /* Always reserve whole 1 MiB chunks. The first generation can use
            the entire mapping while we have no evidence of page reuse. */
         size_t words = (bytes >> 22) * (1u << 18);

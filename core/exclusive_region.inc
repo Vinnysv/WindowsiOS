@@ -92,13 +92,28 @@ static unsigned exclusive_region(Emit *e, const uint32_t *code, unsigned left) {
         put_ool(e, (Ool){.kind=OOL_GROUP, .pc=id});
     }
 
-    /* The new exclusive load supersedes any previous software reservation.
-       The following store clears it, on success and on spurious failure. */
-    if (is_stolen(status)) store = hv_field_set(store, 2, 7);
-    put(e, hv_field_set(load, 1, 15));
-    for (unsigned j = 0; j < count - 2; ++j) put(e, alu[j]);
-    put(e, hv_field_set(store, 1, 15));
-    if (is_stolen(status)) put(e, STR_X(7, 28, slot_of(status)));
+    /* A retry loop with no observable failure path can be linearized as
+       one atomic operation. Require a matching CBNZ to this exact LDXR,
+       an in-place ADD/SUB, and no other register or flag effects.
+       Keep the actual CBNZ for the scalar fallback. */
+    uint64_t latch = e->cur_pc + 12;
+    int fetch_add = !pair && count == 3 && left >= 4 && data == rt && rt != 31 &&
+        latch != e->m->stop_pc && latch != e->m->stop_pc2 &&
+        (alu[0] & 0xbfc003ffu) == ((size == 3 ? 0x91000000u : 0x11000000u) | rt << 5 | rt) &&
+        (code[3] & 0x7fffffffu) == (0x35000000u | (0x7fffdu << 5) | status);
+    if (fetch_add) {
+        put(e, 0xd2800007u | ((alu[0] >> 10) & 4095) << 5); /* movz x7, #amount */
+        if (alu[0] & (1u << 30)) put(e, 0xcb0703e7u);       /* neg x7,x7 */
+        put(e, size << 30 | 0x38e701e0u | rt);              /* ldaddal x7, rt, [x15] */
+        put(e, alu[0]); /* reconstruct the full register, even for byte/halfword stores */
+        put(e, is_stolen(status) ? STR_X(31,28,slot_of(status)) : MOV_X(status,31));
+    } else {
+        if (is_stolen(status)) store = hv_field_set(store, 2, 7);
+        put(e, hv_field_set(load, 1, 15));
+        for (unsigned j = 0; j < count - 2; ++j) put(e, alu[j]);
+        put(e, hv_field_set(store, 1, 15));
+        if (is_stolen(status)) put(e, STR_X(7, 28, slot_of(status)));
+    }
     put(e, 0x92800006u); /* movn x6,#0 */
     put(e, STR_X(6, 28, HV_CPU_EXCL_ADDR));
     return count;

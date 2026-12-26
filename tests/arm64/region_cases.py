@@ -88,6 +88,11 @@ def _exclusives():
                 f"{st} w4,{r}3,[x1]", "cbnz w4,2b",
                 "stxr w5,x13,[x8]", "adc x14,x3,x4",
             ]
+        yield f"atomic_sub_{size}", [
+            "add x1,x0,#512", "cmp x4,x5", "b 1f", ".p2align 7",
+            f"1: ldaxr{suffix} {r}3,[x1]", f"sub {r}3,{r}3,#256",
+            f"stlxr{suffix} w15,{r}3,[x1]", "cbnz x15,1b", "adc x8,x3,x15",
+        ]
         yield f"llsc_cold_{size}", [
             "add x1,x0,#1024", "cmp x5,x12", "b 1f", ".p2align 7",
             f"1: ldaxr{suffix} {r}3,[x1]", f"eor {r}3,{r}3,{r}8",
