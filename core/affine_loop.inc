@@ -79,13 +79,15 @@ static void affine_split_bases(Emit *e, unsigned base, const AffineSpan *span,
    register-indexed form for a solitary scalar load in a cluster. */
 static void affine_body(Emit *e, const uint32_t *body, unsigned n,
                         unsigned index, unsigned scale, uint32_t back, int live15,
-                        const AffineSpan *span, unsigned groups, const uint8_t *regs) {
+                        const AffineSpan *span, unsigned groups, const uint8_t *regs,
+                        uint32_t page_select) {
     enum { LANES = 4 };
+    unsigned lanes = page_select ? 1 : LANES;
     uint32_t exits[LANES];
     uint32_t words[AFFINE_LIMIT];
     uint8_t pointer[AFFINE_LIMIT] = {0};
     memcpy(words, body, n * sizeof(*body));
-    for (unsigned g = 0; g < groups; g++) {
+    for (unsigned g = 0; !page_select && g < groups; g++) {
         uint32_t reads = span[g].reads;
         unsigned j = __builtin_ctz(reads);
         HvMemOp op;
@@ -104,7 +106,7 @@ static void affine_body(Emit *e, const uint32_t *body, unsigned n,
     put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 6);
     uint32_t poll = e->n;
     put(e, 0x35000006u); /* cbnz w6, suspend */
-    for (unsigned lane = 0; lane < LANES; lane++) {
+    for (unsigned lane = 0; lane < lanes; lane++) {
         uint32_t sites[AFFINE_LIMIT];
         put(e, body[0]);
         put(e, body[1]);
@@ -119,14 +121,28 @@ static void affine_body(Emit *e, const uint32_t *body, unsigned n,
                 put(e, ADD_LSL(6, current - 1, index, scale));
             }
             sites[j] = e->n;
+            if (page_select & (1u << j)) {
+                /* Every byte is in one of two validated pages. The low
+                   page-number bit selects its displacement without a TLB
+                   lookup. A load can replace the address on its last use. */
+                HvMemOp op;
+                hv_mem_decode(words[j], &op);
+                put_add_imm(e, 6, body[3] & 31, op.imm);
+                uint32_t ldr = (words[j] & 0xfec0001fu) | 0x00206800u | (6u << 5);
+                put(e, 0x37000006u | (HV_TLB_PAGE_BITS << 19) | (3u << 5));
+                put(e, ldr | (uint32_t)regs[0] << 16);
+                put(e, B_OP | 2);
+                put(e, ldr | (7u << 16));
+                continue;
+            }
             put(e, words[j]);
         }
         for (uint32_t todo = back; todo; todo &= todo - 1)
-            plink(e, sites[__builtin_ctz(todo)], 0, lane + 1 < LANES ? e->n : header, 0);
+            plink(e, sites[__builtin_ctz(todo)], 0, lane + 1 < lanes ? e->n : header, 0);
     }
     put(e, B_OP);
     plink(e, e->n - 1, 0, header, 0);
-    for (unsigned k = 0; k < LANES; k++) link_here(e, exits[k], 0);
+    for (unsigned k = 0; k < lanes; k++) link_here(e, exits[k], 0);
     if (live15) put(e, STR_X(15, 28, HV_CPU_X(15)));
     if (groups) unspill(e, regs, groups - 1);
     e->cur_pc = e->block_va + 8;
@@ -189,6 +205,8 @@ static int affine_loop(Emit *e, const uint32_t *code, unsigned max) {
     int lo = 0, hi = 0, addr_live = 1;
     AffineSpan span[LIMIT];
     unsigned loads = 0, touched = 0, back = 0, n;
+    uint32_t reads = 0;
+    int bytes_only = (e->passes & OPT_PAGE_SELECT) != 0;
     for (n = 4; n < max; n++) {
         uint32_t w = body[n];
         if ((w & 0xfc000000u) == B_OP && sext(w & 0x3ffffff, 26) == -(int64_t)n) break;
@@ -214,6 +232,8 @@ static int affine_loop(Emit *e, const uint32_t *code, unsigned max) {
                 !op.load || op.store || op.vec || op.rn != addr ||
                 op.mode != HV_ADDR_OFFSET) return 0;
             writes = 1u << op.rt;
+            bytes_only &= op.kind == HV_MEM_SINGLE && op.bytes == 1;
+            reads |= 1u << n;
             if (op.kind == HV_MEM_PAIR) writes |= 1u << op.rt2;
             touched |= writes;
             int first = (int)op.imm, last = first + (int)op.bytes - 1;
@@ -276,7 +296,7 @@ static int affine_loop(Emit *e, const uint32_t *code, unsigned max) {
     profile_event(e, 0, 6);
     put(e, ADD_LSL(7, base, 7, 0));
     int live15 = (touched & (1u << 15)) != 0;
-    affine_body(e, body, n, index, scale, back, live15, NULL, 0, NULL);
+    affine_body(e, body, n, index, scale, back, live15, NULL, 0, NULL, 0);
 
     unsigned groups = (e->passes & OPT_SPLIT) ? affine_merge_spans(span, loads) : 0;
     uint8_t regs[AFFINE_GROUPS];
@@ -286,12 +306,33 @@ static int affine_loop(Emit *e, const uint32_t *code, unsigned max) {
         if (r < 0) { groups = 0; break; }
         regs[g] = (uint8_t)r;
     }
+    unsigned mapping_guards = guards;
     if (groups > 1) {
         regs[groups - 1] = 7;
         link_here(e, fragmented, 0);
         affine_split_bases(e, base, span, groups, regs, miss, &guards);
-        affine_body(e, body, n, index, scale, back, live15, span, groups, regs);
+        affine_body(e, body, n, index, scale, back, live15, span, groups, regs, 0);
     } else miss[guards++] = fragmented;
+    /* A cluster that sweeps over a seam cannot have one host base. For
+       byte loads there can never be a straddling individual access. Use a
+       bounded, single-copy loop with both host displacements kept live.
+       Only post-validation branches can reach this version. */
+    if (bytes_only && groups) {
+        int spare = groups > 1 ? regs[0] : pick(&busy);
+        if (spare >= 0) {
+            while (guards > mapping_guards) link_here(e, miss[--guards], 0);
+            regs[0] = (uint8_t)spare;
+            profile_event(e, 1, 6);
+            spill(e, regs, 1);
+            put_add_imm(e, 6, base, lo);
+            put(e, LDR_X(15, 28, HV_CPU_GADDEND));
+            put(e, MOV_X(spare, 15));
+            put(e, 0x36000006u | (HV_TLB_PAGE_BITS << 19) | (3u << 5));
+            put(e, MOV_X(spare, 7));
+            put(e, MOV_X(7, 15));
+            affine_body(e, body, n, index, scale, back, live15, NULL, 2, regs, reads);
+        }
+    }
     for (unsigned k = 0; k < guards; k++) link_here(e, miss[k], 0);
     profile_event(e, 2, 6);
     return 1;

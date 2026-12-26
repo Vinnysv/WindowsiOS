@@ -145,9 +145,22 @@ static int counted_loop(Emit *e, const uint32_t *code, unsigned max) {
     put(e,B_OP);
     plink(e,e->n-1,0,0,0);
 
+    /* A run of individual bytes can end exactly at the mapping boundary.
+       When its final byte would cross, the checked start tag proves a
+       nonempty prefix shorter than both the trip count and poll budget.
+       Finish just that prefix and re-enter with the guest pointer updated. */
+    if (op.bytes == 1 && op.imm == 1) {
+        link_here(e,span_miss,0);
+        profile_event(e,3,15);
+        put(e, SUB_X(6,31,op.rn));
+        put(e, UBFM_X(6,6,0,HV_TLB_PAGE_BITS-1));
+        put(e, LDR_X(7,7,slot + 24));
+        put(e, ADD_LSL(15,op.rn,7,0));
+        put(e,B_OP);
+        plink(e,e->n-1,0,head,0);
+    } else link_here(e,span_miss,0);
     link_here(e,invalid,0);
     link_here(e,tag_miss,0);
-    link_here(e,span_miss,0);
     profile_event(e,4,6);
     return 1;
 }

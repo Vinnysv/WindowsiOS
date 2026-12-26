@@ -43,10 +43,25 @@ __asm__(
     "eor x0,x0,x1\n"
     "add x0,x0,x2\n"
     "b split_scaled\n"
+    ".global split_bytes\n"
+    "split_bytes:\n"
+    "add x12,x12,#1\n"
+    "cmp x12,#33\n"
+    "b.eq split_done\n"
+    "add x13,x10,x12\n"
+    "ldrb w14,[x13]\n"
+    "cbz w14,split_bytes\n"
+    "ldursb x15,[x13,#-3]\n"
+    "ldrsb w16,[x13,#12]\n"
+    "ldrb w13,[x13,#24]\n"
+    "add x0,x0,x15\n"
+    "add x0,x0,x16\n"
+    "eor x0,x0,x13\n"
+    "b split_bytes\n"
     "split_done: nop\n"
     ".popsection\n");
 
-extern const char split_entry[], split_wide[], split_scaled[], split_done[];
+extern const char split_entry[], split_wide[], split_scaled[], split_done[], split_bytes[];
 enum { PAGE = 4096, PA = 0x100000, CODE = 0x10000, DATA = 0x20000, NEXT = DATA + PAGE };
 enum Layout { LINEAR, FORWARD, BACKWARD, MISSING, DENIED };
 #define VA(sym) (CODE + (uintptr_t)(sym) - (uintptr_t)split_entry)
@@ -125,6 +140,32 @@ static int run_both(void) {
            mismatch();
 }
 
+/* Move the seam through overlapping signed/unsigned streams and exercise
+   both possible parities of the first virtual page. */
+static void byte_case(enum Layout layout, unsigned edge, int odd) {
+    tests++;
+    int bad = prepare(&scalar, layout, edge, 3) || prepare(&optimized, layout, edge, 3);
+    System *systems[2] = {&scalar,&optimized};
+    for (int i=0;i<2;i++) {
+        System *s=systems[i];
+        HvCpu *c=&s->cpu;
+        c->pc=VA(split_bytes);
+        if (odd) {
+            uint64_t *pt=(void *)(s->ram + PAGE*2);
+            pt[NEXT/PAGE+3]=pt[NEXT/PAGE];
+            pt[DATA/PAGE+3]=pt[DATA/PAGE];
+            c->x[10]+=3*PAGE;
+            uint64_t pa;
+            bad |= !!hv_mmu_access(c,DATA+3*PAGE,HV_ACC_READ,0,&pa);
+            if (layout < MISSING) bad |= !!hv_mmu_access(c,NEXT+3*PAGE,HV_ACC_READ,0,&pa);
+        }
+    }
+    bad |= run_both();
+    if (layout == FORWARD || layout == BACKWARD)
+        bad |= !optimized.cpu.profile[1] || optimized.cpu.profile[2];
+    if (bad && ++failed <= 8) printf("byte layout=%d edge=%u odd=%d\n",layout,edge,odd);
+}
+
 /* Exercise scaled index arithmetic with a non-unit step and a forward
    edge, a negative unscaled offset, pairs and a non-monotonic load order. */
 static void scaled(enum Layout layout, unsigned edge) {
@@ -197,6 +238,9 @@ static void poll_check(enum Layout layout) {
 int main(void) {
     if (init(&scalar, 1) || init(&optimized, 0)) return 1;
     hv_knob[HV_K_GROUPS] = 0;
+    for (unsigned edge=1;edge<=56;edge++)
+        for (int layout=LINEAR;layout<=DENIED;layout++)
+            for (int odd=0;odd<2;odd++) byte_case(layout,edge,odd);
     /* Sweep the exact boundary through and around every load cluster. */
     for (unsigned edge = 1; edge <= 1200; edge++) {
         if (edge > 52 && edge < 380 && edge % 37) continue;

@@ -109,8 +109,12 @@ static void check(uint64_t entry, unsigned trips, unsigned room, enum Mapping ma
     if (entry == PC(cf_post) || entry == PC(cf_wide)) {
         hits += fast.profile[3];
         misses += fast.profile[4];
-        /* A 65-store probe can retire a valid first chunk before faulting. */
-        if (trips <= 17 && map < SPLIT && fast.pc == VECTOR) bad |= fast.profile[3] != 0;
+        /* Only the mapped prefix of a byte run may complete natively.
+           The first access to the next page must take the fault path. */
+        if (trips <= 17 && map < SPLIT && fast.pc == VECTOR) {
+            unsigned prefix = entry == PC(cf_post) && room != 0;
+            bad |= fast.profile[3] != prefix || !fast.profile[4];
+        }
         if (stop) bad |= fast.profile[3] != 0;
     }
 #endif

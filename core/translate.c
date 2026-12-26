@@ -43,11 +43,11 @@ enum { OPT_REGISTER=1, OPT_LOOP=2, OPT_BURST=4, OPT_EXACT=8, OPT_STREAM=16,
        OPT_SHADOW=4096, OPT_BRANCH_REGION=8192,
        OPT_SPLIT=1u<<14, OPT_COUNTED=1u<<15, OPT_INDEXED=1u<<16,
        OPT_INTEGER=1u<<17, OPT_STACK=1u<<18, OPT_FLOW=1u<<19,
-       OPT_DIRECT=1u<<20, OPT_COMPACT=1u<<21 };
+       OPT_DIRECT=1u<<20, OPT_COMPACT=1u<<21, OPT_PAGE_SELECT=1u<<22 };
 #define DEFAULT_PASSES (OPT_REGISTER|OPT_LOOP|OPT_BURST|OPT_STREAM|OPT_DUAL|OPT_REFILL| \
                         OPT_AFFINE|OPT_PAGE|OPT_REGION|OPT_LEAF|OPT_EXCLUSIVE| \
                         OPT_SHADOW|OPT_BRANCH_REGION|OPT_SPLIT|OPT_COUNTED|OPT_INDEXED| \
-                        OPT_INTEGER|OPT_STACK|OPT_FLOW|OPT_DIRECT|OPT_COMPACT)
+                        OPT_INTEGER|OPT_STACK|OPT_FLOW|OPT_DIRECT|OPT_COMPACT|OPT_PAGE_SELECT)
 static unsigned translation_passes(void) {
     static __thread int initialized;
     static __thread unsigned mask;
@@ -2518,6 +2518,9 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     uint32_t i = loop_prefix(e,code,max);
     int ended = i != 0;
     if (nogroup != 2) stream_loop(e,code,max);
+    /* A streaming loop enters its miss path at every new page. Keep its
+       native refill and retry rather than interpreting a whole vector run. */
+    if (!ended && e->n) e->passes &= ~OPT_COMPACT;
     while (i < max && !ended) {
         uint64_t pc = b->va + 4ull * i;
         if (i > 0 && (pc == m->stop_pc || pc == m->stop_pc2)) break; /* so the dispatcher sees stop_pc at a block start */
