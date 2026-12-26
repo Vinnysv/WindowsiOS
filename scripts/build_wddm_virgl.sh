@@ -14,6 +14,14 @@ git init -q "$src"
 git -C "$src" fetch --depth=1 --no-tags https://github.com/utmapp/virglrenderer.git "$revision"
 git -C "$src" checkout -q --detach FETCH_HEAD
 test "$(git -C "$src" rev-parse HEAD)" = "$revision"
+# The SDK's installed DXMT headers can predate optional Neptune symbols.
+# Resolve against the exact header ABI in the renderer's own pinned wrap.
+dxn=942bd55dc51c06ec6b905bbf64ebab8e913aed43
+grep -Fxq "revision = $dxn" "$src/subprojects/directx-native.wrap"
+git init -q "$tmp/directx-native"
+git -C "$tmp/directx-native" fetch --depth=1 --no-tags https://github.com/osy/directx-native.git "$dxn"
+git -C "$tmp/directx-native" checkout -q --detach FETCH_HEAD
+test "$(git -C "$tmp/directx-native" rev-parse HEAD)" = "$dxn"
 sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
 cc="$(xcrun --sdk iphoneos --find clang)"
 python3 - "$tmp" "$sys" "$sdk" "$cc" <<'PY'
@@ -49,7 +57,7 @@ text=text[:start]+'''#elif defined(__APPLE__)
    free(name);
 '''+text[end:]
 unit.write_text(text)
-# Restrict pkg-config to the three dependencies in the authenticated SDK.
+# Restrict pkg-config to the SDK libraries and pinned DirectX headers.
 # Its upstream .pc files contain absolute paths to a different build host.
 lib=tmp/'lib'
 lib.mkdir()
@@ -61,18 +69,19 @@ for name,framework,version in [('epoxy','epoxy.0','1.5.9'),('vulkan','vulkan.1',
         if not file.is_file():raise SystemExit(f'Missing {file}')
         (lib/f'lib{name}.dylib').symlink_to(file)
         libs=f'-L"{lib}" -l{name}'
+    inc = sysroot/'include' if framework else tmp/'directx-native/include'
     (lib/f'{name}.pc').write_text(f"""Name: {name}
 Description: UTM iOS dependency
 Version: {version}
 Libs: {libs}
-Cflags: -I"{sysroot}/include"
+Cflags: -I"{inc}"
 epoxy_has_egl=1
 epoxy_has_glx=0
 """)
-for header in ['directx-native/dxn_embedder.h','epoxy/egl.h']:
-    if not (sysroot/'include'/header).is_file():raise SystemExit(f'Missing {header}')
+for header in [tmp/'directx-native/include/directx-native/dxn_embedder.h', sysroot/'include/epoxy/egl.h']:
+    if not header.is_file():raise SystemExit(f'Missing {header}')
 flags=['-target','arm64-apple-ios17.0','-isysroot',str(sdk)]
-includes=['-I'+str(sysroot/'include')]
+includes=['-I'+str(tmp/'directx-native/include'),'-I'+str(sysroot/'include')]
 pkg=shutil.which('pkg-config')
 if not pkg:raise SystemExit('pkg-config is required')
 (tmp/'ios.ini').write_text(f"""[binaries]
