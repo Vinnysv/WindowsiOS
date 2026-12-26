@@ -51,6 +51,7 @@ static uint32_t run(uint32_t size) {
 
 Hv3Context *hv3_context(Hv3 *g, uint32_t id) { return id == CTX ? g->contexts : NULL; }
 void hv3_clear_scanout(Hv3 *g) { g->scanout_id = 0; }
+void hv3_forget_view(Hv3 *g,uint32_t id) { CHECK(g && id); }
 void hv_dma_written(HvMachine *m, uint64_t pa, uint64_t bytes) {
     CHECK(m == &machine && invalidations < 8);
     dma_pa[invalidations] = pa;

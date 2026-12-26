@@ -136,6 +136,7 @@ static NSString *const kDesktopShaderSource =
     _Atomic unsigned linkRate;
     _Atomic bool requested;
     _Atomic bool idle;
+    _Atomic bool refreshAvailable;
 #endif
 #endif
 }
@@ -162,6 +163,7 @@ static NSString *const kDesktopShaderSource =
         atomic_init(&linkRate, 0);
         atomic_init(&requested, false);
         atomic_init(&idle, true);
+        atomic_init(&refreshAvailable, false);
 #endif
 #endif
         device = MTLCreateSystemDefaultDevice();
@@ -193,8 +195,12 @@ static NSString *const kDesktopShaderSource =
 }
 
 - (void)screenRefresh:(CADisplayLink *)sender {
-    if (sender == displayLink && atomic_load_explicit(&linkRate, memory_order_acquire))
+    if (sender == displayLink && atomic_load_explicit(&linkRate, memory_order_acquire)) {
+        // If this tick finds no new Windows frame, keep the opportunity
+        // available. A flip later in this interval can present immediately.
+        atomic_store_explicit(&refreshAvailable,true,memory_order_release);
         [self requestTick];
+    }
 }
 
 // The presenter lock serializes rate requests. Only UIKit's main run loop
@@ -449,6 +455,11 @@ static NSString *const kDesktopShaderSource =
 #if HV_WDDM
             if (!resized && frame.generation==lastDesktopFrame) {
                 [self backOffWhenIdle];
+                os_unfair_lock_unlock(&lock);
+                return;
+            }
+            if (!resized && atomic_load_explicit(&linkRate,memory_order_relaxed) &&
+                !atomic_exchange_explicit(&refreshAvailable,false,memory_order_acq_rel)) {
                 os_unfair_lock_unlock(&lock);
                 return;
             }
@@ -749,7 +760,9 @@ void hv_fb_metal_set_frame_limit(HvFbDisplay *fb, unsigned frame_limit) {
 void hv_fb_metal_wake(HvFbDisplay *fb) {
 #if TARGET_OS_IPHONE && HV_WDDM
     HvFbMetalPresenter *p = presenter(fb, NO);
-    if (p && atomic_load_explicit(&p->idle, memory_order_acquire))
+    if (p && (atomic_load_explicit(&p->idle, memory_order_acquire) ||
+             (atomic_load_explicit(&p->linkRate,memory_order_relaxed) &&
+              atomic_load_explicit(&p->refreshAvailable,memory_order_acquire))))
         [p requestTick];
 #else
     (void)fb;

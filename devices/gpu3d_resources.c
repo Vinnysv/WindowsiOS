@@ -43,6 +43,7 @@ static void detach(Hv3 *g, Hv3Resource *r) {
 void hv3_drop_resource(Hv3 *g, Hv3Resource *r) {
     if (!g || !r || !r->id || !g->api.resource_unref ||
         (r->iov && !g->api.resource_detach_iov)) return;
+    hv3_forget_view(g,r->id);
     if (g->scanout_id == r->id) hv3_clear_scanout(g);
     if (r->mapping) {
         hv3_unmap(g, r);

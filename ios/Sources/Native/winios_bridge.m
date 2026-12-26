@@ -78,6 +78,9 @@ static _Atomic uint32_t active_output_size;
     uint32_t _lastRequestedMode;
     unsigned _resolutionAttempts;
     double _nextModeNotify;
+    GLDisplayStats _dockBase, _dockPrev;
+    double _dockTime;
+    uint64_t _dockPeakTenths;
     uint64_t _lastMachTicks;
     uint64_t _lastWfiTicks;
     double _lastWfiIdlePct;
@@ -842,6 +845,9 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         _lastRequestedMode = running ? screenMode : 0;
         _resolutionAttempts = 0;
         _nextModeNotify = uptime + 4;
+        _dockBase = _dockPrev = displayStats;
+        _dockTime=uptime;
+        _dockPeakTenths=0;
     }
     if (screenMode && running && wddmStatus>0 && wddmSubmits && hv3_has_frame() &&
         !hv3_firmware_forced() && w && h) {
@@ -1043,12 +1049,26 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     // The dock occupies the USB port, so a PC cannot monitor the session
     // live. Retain the last connected display sample, only aggregate data.
     if (running && screenMode) {
+        if (uptime - _dockTime >= 1.5) {
+            double span=uptime-_dockTime;
+            uint64_t rate=(uint64_t)(10.0*(displayStats.direct_presented-_dockPrev.direct_presented)/span+0.5);
+            if (span<=4.5 && rate>_dockPeakTenths) _dockPeakTenths=rate;
+            _dockPrev=displayStats;
+            _dockTime=uptime;
+        }
         NSString *record=[NSString stringWithFormat:
-            @"build=%@\noutput=%ux%u\nguest=%ux%u\nlimit=%u\nmouse=%llu\nreports=%llu\ndelay_us=%llu\nlate=%llu\nshown=%llu\nnotices=%u\nacks=%u\n",
+            @"build=%@\noutput=%ux%u\nguest=%ux%u\nlimit=%u\nmouse=%llu\nreports=%llu\ndelay_us=%llu\nlate=%llu\nshown=%llu\nnotices=%u\nacks=%u\n"
+            @"peak_tenths=%llu\nframes=%llu\nsamples=%llu\nlatency_us=%llu\nlate_display=%llu\ndropped=%llu\ncoalesced=%llu\n",
             [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"],
             screenMode>>16, screenMode&65535u,w,h,display_frame_limit(thermalState,lowPowerMode),
             inputTimes[0],inputTimes[1],inputTimes[2],inputTimes[3],displayStats.direct_presented,
-            hv_virtio_gpu_mode_events(),hv_virtio_gpu_mode_acks()];
+            hv_virtio_gpu_mode_events(),hv_virtio_gpu_mode_acks(),
+            _dockPeakTenths,displayStats.direct_presented-_dockBase.direct_presented,
+            displayStats.direct_samples-_dockBase.direct_samples,
+            displayStats.direct_latency_us-_dockBase.direct_latency_us,
+            displayStats.direct_late_33-_dockBase.direct_late_33,
+            displayStats.direct_dropped-_dockBase.direct_dropped,
+            displayStats.direct_coalesced-_dockBase.direct_coalesced];
         [record writeToFile:[[self documentsPath] stringByAppendingPathComponent:@"dock_status.txt"]
                  atomically:YES encoding:NSUTF8StringEncoding error:nil];
     }

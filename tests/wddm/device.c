@@ -37,6 +37,7 @@ void hv_gicv3_its_msi(HvGicIts *its,uint32_t dev,uint32_t ev) { (void)its;(void)
 H3_CMD(hv3_display_cmd) { (void)g;(void)cmd;(void)size;(void)out;*len=0;return H3_ERR; }
 void hv3_cursor(Hv3 *g,const uint8_t *cmd,uint32_t size) { (void)g;(void)cmd;(void)size; }
 void hv3_clear_scanout(Hv3 *g) { CHECK(active==g); }
+void hv3_forget_view(Hv3 *g,uint32_t id) { CHECK(active==g && id); }
 void hv3_display_close(Hv3 *g) { CHECK(active==g); }
 
 static void caps(uint32_t id,uint32_t *ver,uint32_t *bytes) {

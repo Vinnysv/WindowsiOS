@@ -45,6 +45,9 @@ typedef struct Hv3 {
     Hv3Context contexts[H3_MAX_CTX];
     uint64_t backing_bytes;
     void *fences,*scanout,*runtime,*aperture;
+    /* Small working set of retained native views for a rotating flip chain. */
+    struct { uint32_t id; void *view; } scanout_views[3];
+    unsigned next_view;
     uint32_t scanout_id;
     uint64_t commands,submits,errors;
     uint32_t last_error;
@@ -99,6 +102,7 @@ void hv3_poll(Hv3 *g);
 void hv3_fence(void *cookie,uint32_t token);
 void hv3_context_fence(void *cookie,uint32_t ctx,uint32_t ring,uint64_t token);
 void hv3_clear_scanout(Hv3 *g);
+void hv3_forget_view(Hv3 *g,uint32_t id);
 void hv3_display_close(Hv3 *g);
 void hv3_cursor(Hv3 *g,const uint8_t *cmd,uint32_t size);
 Hv3 *hv3_start(HvVirtio *v,HvFbDisplay *display);

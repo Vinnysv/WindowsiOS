@@ -113,9 +113,22 @@ static void selectSurface(Hv3 *g,Hv3Surface *s) {
     g->scanout_id = s ? s->layout.id : 0;
 }
 
+void hv3_forget_view(Hv3 *g,uint32_t resource) {
+    // dev_mu serializes lookup and removal. Already committed Metal work
+    // retains its own owner even after Windows releases the resource ID.
+    for (size_t i=0;i<sizeof(g->scanout_views)/sizeof(g->scanout_views[0]);i++) {
+        if (g->scanout_views[i].view && (!resource || g->scanout_views[i].id==resource)) {
+            CFRelease(g->scanout_views[i].view);
+            g->scanout_views[i].view=NULL;
+            g->scanout_views[i].id=0;
+        }
+    }
+}
+
 void hv3_clear_scanout(Hv3 *g) {
     if (!g) return;
     selectSurface(g,nil);
+    hv3_forget_view(g,0);
     publish(nil);
     if (g->display) hv_fb_display_clear_scanout(g->display);
 }
@@ -158,6 +171,20 @@ static uint32_t set(Hv3 *g, SetScanout *p, int blob) {
     Hv3Surface *previous=(__bridge Hv3Surface *)g->scanout;
     if (previous && !memcmp(&previous->layout.rect, &p->rect, sizeof(*p)-sizeof(p->header)))
         return H3_OK;
+    // Each newly imported shmem view maps and wraps an entire backing
+    // file. Reuse matching views while the resource lives, including when
+    // DWM alternates back buffers. Never reuse content after an ID release.
+    const unsigned slots=sizeof(g->scanout_views)/sizeof(g->scanout_views[0]);
+    for (unsigned i=0; i<slots; i++) {
+        if (g->scanout_views[i].id!=p->id) continue;
+        Hv3Surface *cached=(__bridge Hv3Surface *)g->scanout_views[i].view;
+        if (cached && !memcmp(&cached->layout.rect,&p->rect,sizeof(*p)-sizeof(p->header))) {
+            selectSurface(g,cached);
+            return H3_OK;
+        }
+        hv3_forget_view(g,p->id);
+        break;
+    }
     Hv3Surface *s=[Hv3Surface new];
     if (!s) return H3_NOMEM;
     s->layout=*p;
@@ -178,6 +205,12 @@ static uint32_t set(Hv3 *g, SetScanout *p, int blob) {
     }
     if (!s->texture && (p->rect.w>HV_DISPLAY_MAX_WIDTH || p->rect.h>HV_DISPLAY_MAX_HEIGHT))
         return H3_PARAM;
+    if (s->texture && r->blob_mem==VIRGL_RENDERER_BLOB_MEM_HOST3D && r->size<=(40ull<<20)) {
+        unsigned i=g->next_view++%slots;
+        if (g->scanout_views[i].view) CFRelease(g->scanout_views[i].view);
+        g->scanout_views[i].id=p->id;
+        g->scanout_views[i].view=(__bridge_retained void *)s;
+    }
     selectSurface(g,s);
     return H3_OK;
 }
