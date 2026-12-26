@@ -2,7 +2,7 @@ name: Build iOS VirtIO renderer
 on:
   push:
     branches: [cpu-scaling]
-    paths: ['.github/workflows/renderer.yml','scripts/build_wddm_virgl.sh']
+    paths: ['.github/workflows/renderer.yml','scripts/build_wddm_virgl.sh','scripts/guard_neptune_maps.py']
   workflow_dispatch:
 permissions:
   contents: read

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-or-later
-# Build the native D3D11 backend from UTM v5.0.9-2's pinned sources.
+# Build the native D3D11 backend with fence and texture-view fixes.
 # The release sysroot provides the iPhoneOS LLVM 15 headers and archives.
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
@@ -9,8 +9,8 @@ out="$root/build/wddm"
 mkdir -p "$out"
 tmp="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/winvm-dxmt.XXXXXXXX")"
 src="$tmp/dxmt"
-dxmt=1fe2e752c98207518a99c9322482f63ebb9f0232
-dxn=7258be1c56cdbf1e55c56b1bc4a866169c8ca0da
+dxmt=0df22f61837f39c701f025aac1eb9783ec95a963
+dxn=5f17578dafb97d107abcc81d4e439bcc27d3ae88
 headers=9df86f2341616ef1888ae59919feaa6d4fad693d
 sdk="$(xcrun --sdk iphoneos --show-sdk-path)"
 cc="$(xcrun --sdk iphoneos --find clang)"

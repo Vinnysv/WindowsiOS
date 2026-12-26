@@ -14,6 +14,7 @@ git init -q "$src"
 git -C "$src" fetch --depth=1 --no-tags https://github.com/utmapp/virglrenderer.git "$revision"
 git -C "$src" checkout -q --detach FETCH_HEAD
 test "$(git -C "$src" rev-parse HEAD)" = "$revision"
+python3 "$root/scripts/guard_neptune_maps.py" "$src/src/neptune/npt_resource.c"
 # The SDK's installed DXMT headers can predate optional Neptune symbols.
 # Resolve against the exact header ABI in the renderer's own pinned wrap.
 dxn=942bd55dc51c06ec6b905bbf64ebab8e913aed43
