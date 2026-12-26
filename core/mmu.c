@@ -42,6 +42,7 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
         /* MMU off: flat, everything allowed. Data is Device-nGnRnE, fetches Normal. */
         out->pa = va;
         out->r = out->w = out->x = 1;
+        out->global = 1;
         out->block_size = 1ull << 30;
         out->attr = acc == HV_ACC_EXEC ? 0xff : 0x00;
         return;
@@ -111,6 +112,7 @@ void hv_mmu_walk(HvCpu *cpu, uint64_t va, HvAccess acc, int el, HvWalk *out) {
         out->block_size = size;
         out->pa = (desc & OA_MASK & ~(size - 1)) | (va & (size - 1));
         out->attr = (cpu->mair_el1 >> (((desc >> 2) & 7) * 8)) & 0xff;
+        out->global = !(desc >> 11 & 1);
         if (!(desc & (1u << 10))) {
             out->fsc = HV_FSC_ACCESS(level);
             return;
@@ -384,6 +386,13 @@ void hv_ijc_reset(HvCpu *cpu, int kernel) {
 
 void hv_ijc_switch_kernel(HvCpu *cpu, uint64_t new_ttbr1) {
     uint64_t kt = (new_ttbr1 & OA_MASK) ? new_ttbr1 : 0;
+    if (kt && !cpu->kernel_code_ng) return; /* every kernel page run so far is mapped in all of them */
+    if (cpu->kernel_code_ng == 1) { /* the shared salt holds this TTBR1's own targets: nobody may come back to it */
+        cpu->kernel_code_ng = 2;
+        memset(cpu->kttbr_map, 0, sizeof cpu->kttbr_map);
+        cpu->kttbr_next = 0;
+        __atomic_store_n(&cpu->kttbr_count, 0, __ATOMIC_RELAXED);
+    }
     ret_new(cpu, 1);
     if (!kt) {
         hv_ijc_reset(cpu, 1);
@@ -723,7 +732,7 @@ void hv_tlb_flush_va(HvCpu *cpu, uint64_t va) {
    this entry was there, it must not stay writable. */
 static void stash_drop(HvPerCpu *p, int asid);
 
-static void write_guard(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code, HvTlbEntry *e) {
+static void write_hint(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code) {
     /* Say where, so that the page becoming code drops just this entry (or, if
        this CPU now maps it writable twice, makes the protector scan). */
     uint64_t *hint = &ram->whint[pg * HV_MAX_CPUS + cpu->index];
@@ -741,6 +750,10 @@ static void write_guard(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code, HvTl
         if (!have) now = place >= 0 ? (old & ~(0xffffull << (16 * place))) | mine << (16 * place) : HV_WHINT_MANY;
         if (now != old) __atomic_store_n(hint, now, __ATOMIC_RELAXED);
     }
+}
+
+static void write_guard(HvCpu *cpu, HvRam *ram, uint64_t pg, uint32_t code, HvTlbEntry *e) {
+    write_hint(cpu, ram, pg, code);
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     if (__atomic_load_n(&ram->code_pages[pg], __ATOMIC_RELAXED)) e->write_tag = HV_TLB_INVALID;
 }
@@ -791,9 +804,11 @@ static void tlb_fill(HvCpu *cpu, uint64_t va, int el, const HvWalk *w) {
     HvTlbEntry *e = hv_tlb_ent(cpu, slot, table);
     if (!((page_va >> 55) & 1)) {
         note_user_slot(cpu, (uint16_t)hv_tlb_code(slot, table));
-    } else {
+    } else if (!w->global) {
         if (cpu->nkernel_fills < HV_KERNEL_FILLS) cpu->kernel_fills[cpu->nkernel_fills] = (uint16_t)hv_tlb_code(slot, table);
         if (cpu->nkernel_fills <= HV_KERNEL_FILLS) cpu->nkernel_fills++;
+        if (w->x && el && !cpu->kernel_code_ng) cpu->kernel_code_ng = 1; /* see hv_ijc_switch_kernel */
+        if (cpu->pc_state) hv_perf_add(cpu->pc_state->perf, HV_PERF_KERNEL_LOCAL, 1);
     }
     e->addend = (int64_t)((uint64_t)(uintptr_t)(ram->host + (page_pa - ram->pa)) - page_va);
     e->read_tag = w->r ? page_va - HV_TLB_ADJ : HV_TLB_INVALID;
@@ -1133,6 +1148,11 @@ static int kernel_entry(const HvTlbEntry *e) {
     return (int)((tag >> 55) & 1);
 }
 
+/* TTBR1 names another address space, or an ASID went: the kernel's non-global
+   entries go. Windows writes TTBR1 at every process switch, tens of thousands
+   of times a second. Its kernel is mapped global, and the architecture lets a
+   TLB keep that until a TLBI. Dropping it all meant walking for every kernel
+   page again after every switch. */
 void hv_tlb_flush_kernel(HvCpu *cpu) {
     if (cpu->m) cpu->m->stats.tlb_flushes++;
     uint32_t n = cpu->nkernel_fills;
@@ -1249,8 +1269,20 @@ void hv_tlb_switch_user(HvCpu *cpu, uint64_t old, uint64_t now) {
                     const uint8_t *host = (const uint8_t *)(uintptr_t)(e->write_tag + HV_TLB_ADJ + e->addend);
                     HvRam *ram = ram_of_host(m, host);
                     if (!ram) e->write_tag = HV_TLB_INVALID;
-                    else write_guard(cpu, ram, (uint64_t)(host - ram->host) >> HV_TLB_PAGE_BITS, r->slot[j], e);
+                    else write_hint(cpu, ram, (uint64_t)(host - ram->host) >> HV_TLB_PAGE_BITS, r->slot[j]);
                 }
+            }
+            /* write_guard's second half, with one barrier for all of them: a page that
+               became code either finds its hint above or is seen here. A barrier for
+               each of the hundreds of entries was most of the cost of a switch. */
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            for (uint32_t j = 0; j < r->n; j++) {
+                HvTlbEntry *e = &cpu->tlb[0] + r->slot[j];
+                if (e->write_tag == HV_TLB_INVALID) continue;
+                const uint8_t *host = (const uint8_t *)(uintptr_t)(e->write_tag + HV_TLB_ADJ + e->addend);
+                HvRam *ram = ram_of_host(m, host);
+                if (__atomic_load_n(&ram->code_pages[(uint64_t)(host - ram->host) >> HV_TLB_PAGE_BITS], __ATOMIC_RELAXED))
+                    e->write_tag = HV_TLB_INVALID;
             }
             hv_perf_add(p->perf, HV_PERF_RESTORED, r->n);
             if (m->stats_interval) m->stats.stash_hits++;

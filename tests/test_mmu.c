@@ -190,6 +190,135 @@ static void translated_loads(HvMachine *m, HvCpu *cpu) {
     check_load(cpu, "large block revoked", large + (a - PT_PA), 0, HV_FSC_TRANSLATION(2));
 }
 
+/* Windows writes TTBR1 at every process switch while nearly all of its kernel is
+   mapped global. Global pages must stay in the TLB, and non-global ones, data and
+   code, must never leak from one TTBR1 to another. */
+#define KGLOBAL 0xffffffc000041000ull
+#define KLOCAL  0xffffffc000042000ull
+#define KDATA   0xffffffc000043000ull
+#define KSHARED 0xffffffc000044000ull
+#define NG (1ull << 11)
+static void set_ttbr1(HvCpu *cpu, uint64_t root, uint64_t asid) {
+    cpu->el = cpu->spsel = 1;
+    cpu->x[0] = asid << 48 | root;
+    hv_sysreg_msr(cpu, 0xd5182020u, 0);
+}
+static void check_kernel(HvCpu *cpu, const char *what, uint64_t target, uint64_t code, uint64_t local, uint64_t shared) {
+    const unsigned loops = 24;
+    cpu->el = cpu->spsel = 1;
+    cpu->pc = KGLOBAL;
+    cpu->x[0] = cpu->x[3] = cpu->x[4] = 0;
+    cpu->x[1] = loops;
+    cpu->x[2] = KDATA;
+    cpu->x[5] = KSHARED;
+    cpu->x[10] = target;
+    int result = hv_run(cpu);
+    checks++;
+    if (result != HV_EXIT_HALT || cpu->pc != KGLOBAL + 24 || cpu->x[0] != code * loops || cpu->x[3] != local || cpu->x[4] != shared) {
+        printf("  FAIL kernel %s: exit %d pc %llx code %llu data %llx shared %llx\n", what, result, (unsigned long long)cpu->pc,
+               (unsigned long long)cpu->x[0] / loops, (unsigned long long)cpu->x[3], (unsigned long long)cpu->x[4]);
+        failures++;
+    }
+}
+static int kernel_cached(HvCpu *cpu, uint64_t va) {
+    HvTlbEntry *e = hv_tlb_ent(cpu, (uint32_t)(va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), 1);
+    return e->read_tag == va - HV_TLB_ADJ;
+}
+static void want(const char *what, int got, int expected) {
+    checks++;
+    if (got != expected) {
+        printf("  FAIL %s: %d, expected %d\n", what, got, expected);
+        failures++;
+    }
+}
+static void kernel_switches(HvMachine *m, HvCpu *cpu) {
+    hv_cpu_reset(cpu, m);
+    pt_next = 0;
+    enum { N = 3 };
+    const uint64_t text = PT_PA + 0xb0000, shared = PT_PA + 0xb1000, moved = PT_PA + 0xb2000, common = PT_PA + 0xb3000;
+    uint64_t root[N], own[N], data[N], *shared_pte[N];
+    const uint64_t code = PAGE | AF | AP(2), rw = PAGE | AF | AP(0) | PXN | UXN;
+    for (int i = 0; i < N; i++) {
+        root[i] = alloc_table();
+        own[i] = PT_PA + 0xb4000 + (uint64_t)i * 4096;
+        data[i] = PT_PA + 0xb8000 + (uint64_t)i * 4096;
+        map(root[i], 12, 39, KGLOBAL, 3, text | code, 0);
+        map(root[i], 12, 39, KGLOBAL + 0x8000, 3, common | code, 0);
+        map(root[i], 12, 39, KLOCAL, 3, own[i] | code | NG, 0);
+        map(root[i], 12, 39, KDATA, 3, data[i] | rw | NG, 0);
+        shared_pte[i] = map(root[i], 12, 39, KSHARED, 3, shared | rw, 0);
+        uint32_t *c = (uint32_t *)host(own[i]);
+        c[0] = 0x91000000u | (uint32_t)(i + 1) << 10; /* add x0,x0,#i+1 */
+        c[1] = 0xd65f03c0u;                           /* ret */
+        *host(data[i]) = 0x1000 + (uint64_t)i;
+    }
+    static const uint32_t loop[] = {
+        0xd63f0140, /* blr x10 */
+        0xf9400043, /* ldr x3,[x2] */
+        0xf94000a4, /* ldr x4,[x5] */
+        0xf1000421, /* subs x1,x1,#1 */
+        0x54ffff81, /* b.ne loop */
+        0xd503201f, /* nop */
+    };
+    memcpy(host(text), loop, sizeof loop);
+    uint32_t *c = (uint32_t *)host(common);
+    c[0] = 0x91001c00u; /* add x0,x0,#7 */
+    c[1] = 0xd65f03c0u;
+    *host(shared) = 0x5555;
+    *host(moved) = 0x6666;
+    m->stop_pc = KGLOBAL + 24;
+    m->stop_pc2 = 0x400;
+    cpu->tcr_el1 = 25 | 25u << 16 | 2u << 30 | (1ull << 22) | (1ull << 7) | (5ull << 32) | (1ull << 36);
+    cpu->mair_el1 = 0xff;
+    cpu->sctlr_el1 |= 1;
+    set_ttbr1(cpu, root[0], 1);
+    hv_tlb_flush(cpu);
+
+    /* Only global code so far: one set of branch targets serves every process. */
+    for (int i = 0; i < 9; i++) {
+        int p = i % N;
+        set_ttbr1(cpu, root[p], (uint64_t)p + 1);
+        want("non-global page dropped at a switch", kernel_cached(cpu, KDATA), 0);
+        if (i) want("global page kept at a switch", kernel_cached(cpu, KSHARED), 1);
+        check_kernel(cpu, "global code", KGLOBAL + 0x8000, 7, *host(data[p]), *host(shared));
+    }
+    want("global kernel code only", cpu->kernel_code_ng, 0);
+    want("one salt for global code", (int)(cpu->ijc_salt[1] >> 48 == cpu->kernel_gen), 1);
+
+    /* Each process's own code at one address, after targets were shared: 0 fills
+       it under the shared salt, and 1 and 2 must not find 0's. */
+    for (int i = 0; i < 12; i++) {
+        int p = (i * i + i / 3) % N;
+        set_ttbr1(cpu, root[p], (uint64_t)p + 1);
+        check_kernel(cpu, "own code", KLOCAL, (uint64_t)p + 1, *host(data[p]), *host(shared));
+        check_kernel(cpu, "common code", KGLOBAL + 0x8000, 7, *host(data[p]), *host(shared));
+    }
+    want("non-global kernel code seen", cpu->kernel_code_ng, 2);
+
+    /* A global page changes only at a TLBI, here and from another CPU. */
+    for (int i = 0; i < N; i++) *shared_pte[i] = moved | rw;
+    hv_tlb_flush_va(cpu, KSHARED);
+    check_kernel(cpu, "global remap", KGLOBAL + 0x8000, 7, *host(data[(cpu->ttbr1_el1 >> 48) - 1]), *host(moved));
+    for (int i = 0; i < N; i++) *shared_pte[i] = shared | rw;
+    want("remote TLBI of a global page", hv_tlbi_drop_remote_va(cpu, KSHARED, -1), 1);
+    set_ttbr1(cpu, root[0], 1);
+    check_kernel(cpu, "global remap by another CPU", KGLOBAL + 0x8000, 7, *host(data[0]), *host(shared));
+
+    /* TLBI ASIDE1 takes the non-global pages and leaves the global ones. */
+    cpu->el = 1;
+    cpu->x[1] = 9ull << 48;
+    hv_sysreg_sys(cpu, 0xd5088341u, 0); /* tlbi aside1is, x1 */
+    want("global page after TLBI by ASID", kernel_cached(cpu, KSHARED), 1);
+    want("non-global page after TLBI by ASID", kernel_cached(cpu, KDATA), 0);
+
+    /* More non-global pages than the log holds: the scan may drop more, never less. */
+    uint64_t pa;
+    for (unsigned i = 0; i <= HV_KERNEL_FILLS; i++) hv_mmu_access(cpu, KDATA, HV_ACC_READ, 1, &pa);
+    set_ttbr1(cpu, root[1], 2);
+    want("non-global page after a full log", kernel_cached(cpu, KDATA), 0);
+    check_kernel(cpu, "after a full log", KLOCAL, 2, *host(data[1]), *host(shared));
+}
+
 int main(void) {
     static HvMachine m;
     static HvCpu cpu;
@@ -497,6 +626,7 @@ int main(void) {
     }
 
     translated_loads(&m, &cpu);
+    kernel_switches(&m, &cpu);
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }

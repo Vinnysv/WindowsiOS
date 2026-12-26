@@ -410,10 +410,14 @@ void hv_tlbi_apply(HvCpu *cpu, uint32_t op1, uint32_t crn, uint32_t crm, uint32_
         int all_asids = op2 == 3 || op2 == 7; /* VAAE1, VAALE1 */
         hv_tlb_flush_va_asid(cpu, va, all_asids ? -1 : tasid);
     } else if (by_asid) {
-        hv_tlb_flush_user(cpu);
+        /* The live user entries are all the running process's (a switch puts them
+           aside). Windows sends this for a process that is ending, and dropping
+           the running one's on every CPU made each of them walk again. */
+        uint64_t running = hv_mmu_ukey(cpu);
+        if (!running || (int)(running >> 48) == tasid) hv_tlb_flush_user(cpu);
         hv_tlb_stash_drop(cpu, tasid);
         hv_tlb_flush_kernel(cpu);
-        hv_ijc_reset(cpu, 1);
+        if (cpu->kernel_code_ng) hv_ijc_reset(cpu, 1); /* global code belongs to no ASID */
         cpu->m->stats.reset_why[1]++;
         hv_ijc_drop_asid(cpu, (uint16_t)tasid);
     } else {

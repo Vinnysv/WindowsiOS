@@ -153,12 +153,19 @@ typedef struct HvCpu {
 #define HV_USER_FILLS 2048
     uint16_t user_fills[HV_USER_FILLS];
     uint32_t nuser_fills;
+    /* The same for kernel pages mapped non-global (nG): only those belong to one
+       address space. Global ones outlive a TTBR1 write, as they do in hardware. */
 #define HV_KERNEL_FILLS 4096
     uint16_t kernel_fills[HV_KERNEL_FILLS];
     uint32_t nkernel_fills;
 #define HV_KTTBR_SLOTS 64
     struct { uint64_t ttbr1; uint16_t kgen; } kttbr_map[HV_KTTBR_SLOTS];
     uint32_t kttbr_next, kttbr_count;
+    /* Whether this CPU ever ran a non-global kernel page. Until it does, the kernel's
+       code is the same under every TTBR1, and so are its cached branch targets.
+       1: it just did, and the targets cached under the shared salt now include some
+       of this TTBR1's own. 2: the next switch has retired that salt. */
+    int kernel_code_ng;
     /* Indirect-branch cache salts live in bits 63..48, which no user VA sets and
        every kernel VA has all ones in, so each salt value names a distinct set
        of tags. User salts are per ASID (asid_cid[ASID], 0 = none yet), so a
