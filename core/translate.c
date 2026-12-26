@@ -1251,12 +1251,10 @@ static void translate_mem_impl(Emit *e, uint32_t insn, uint64_t pc) {
     if (dense && direct) {
         addend = A;
         put(e, LDR_X(A, T, tlb + 8));
-    } else if (dense && fast_read && (pair || fixed_vec || op.mode == HV_ADDR_REG)) {
-        /* Indexed/offset accesses need A live for the exact fault address.
-           Consume the slot pointer in T while the tag is in flight. Paired
-           and structure operations form the host address before reusing T
-           for any displaced operands. A scalar load may use [A,T] even
-           when its destination is T, since it has no host writeback. */
+    } else if (dense && fast_read && (pair || fixed_vec) && op.bytes >= HV_TLB_ADJ + 1) {
+        /* Overlap the wide access's displacement load with tag validation.
+           Narrow indexed accesses keep T for 109's out-of-line tail check.
+           An extra inline bounds adjustment costs cycles in scalar code. */
         addend = T;
         put(e, LDR_X(T, T, tlb + 8));
     }
