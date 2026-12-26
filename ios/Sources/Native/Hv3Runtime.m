@@ -6,6 +6,7 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -18,10 +19,17 @@ static pthread_mutex_t lifecycle = PTHREAD_MUTEX_INITIALIZER;
 static Hv3 *owner;
 static void *virgl, *dxmt, *loader, *icd;
 static int has_vulkan;
+static void (*_Atomic shared_stats)(uint64_t [4]);
 /* 0 idle. A failed startup retains the last attempted stage: 1 frameworks,
    2 ANGLE, 3 renderer, 4 Neptune. 5 and 6 indicate a live renderer,
    respectively without and with an enumerated Vulkan device. */
 static int runtime_phase;
+
+void hv3_shared_stats(uint64_t out[4]) {
+    memset(out, 0, 4 * sizeof(*out));
+    void (*read)(uint64_t [4]) = atomic_load_explicit(&shared_stats, memory_order_acquire);
+    if (read) read(out);
+}
 
 int hv3_runtime_status(void) {
     return __atomic_load_n(&runtime_phase, __ATOMIC_RELAXED);
@@ -63,6 +71,9 @@ static int load_renderer(Hv3 *g) {
         fprintf(stderr, "winvm: DXMT Direct3D 11 ABI mismatch\n");
         return -ENOTSUP;
     }
+    /* Optional: only this app's own build of the backend counts them. */
+    atomic_store_explicit(&shared_stats,
+        (void (*)(uint64_t [4]))dlsym(dxmt, "dxmt_shared_stats"), memory_order_release);
 #define LOAD_ENTRY(name) do { \
         g->api.name = (__typeof__(g->api.name))dlsym(virgl, "virgl_renderer_" #name); \
         if (!g->api.name) { \
@@ -181,6 +192,7 @@ int hv3_runtime_init(Hv3 *g) {
             (void)setrlimit(RLIMIT_NOFILE, &files);
         }
         int initialized = 0;
+        hv3_errors_reset();
         stage(1);
         rc = load_renderer(g);
         if (!rc) {

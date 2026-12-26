@@ -97,14 +97,14 @@ enum { LEFT = 1, RIGHT = 2, MIDDLE = 4, BACK = 8, FORWARD = 16 };
     if ((_buttons | _touchButtons) != before) [self sendX:0 y:0 wheel:0];
 }
 
-/* The raw wheel's vertical axis is x, negative away from the user. HID counts
-   that direction as positive. iOS may scale a notch below 1, so the first
-   event after a pause always moves by at least one step. */
+/* The raw wheel's vertical axis is x and has the sign of a HID wheel: positive
+   away from the user. iOS may scale a notch below 1, so the first event after
+   a pause always moves by at least one step. */
 - (void)wheelX:(float)value {
     if (!isfinite(value) || value == 0) return;
     atomic_fetch_add_explicit(&_wheels, 1, memory_order_relaxed);
     _wheelSeen = YES;
-    float amount = fmaxf(-12, fminf(12, -value));
+    float amount = fmaxf(-12, fminf(12, value));
     CFTimeInterval now = CACurrentMediaTime();
     if (now - _wheelTime > 0.15 || amount * _wheel < 0) {
         _wheel = 0;

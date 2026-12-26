@@ -109,6 +109,13 @@ Hv3 *hv3_start(HvVirtio *v,HvFbDisplay *display);
 void hv3_stop(Hv3 *g);
 void hv3_reset(Hv3 *g);
 int hv3_control(Hv3 *g,const HvVirtqElem *elem); // bytes written, -1 for deferred
+// Failures by request and reply, request in the high half. Zero ends the list.
+enum { H3_ERROR_KINDS=12 };
+void hv3_error_kinds(uint32_t kind[H3_ERROR_KINDS],uint32_t count[H3_ERROR_KINDS]);
+void hv3_errors_reset(void);
+// Surfaces shared by Windows processes: ranges, mapped bytes, bytes that would
+// otherwise be mapped again, renderer allocations that had to wait.
+void hv3_shared_stats(uint64_t out[4]);
 #ifdef __cplusplus
 }
 #endif

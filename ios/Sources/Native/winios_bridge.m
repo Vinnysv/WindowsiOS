@@ -4,6 +4,7 @@
 #include "gpu3d.h"
 #include "gpu3d_display.h"
 #include "virtio_gpu.h"
+#include "frame_queue.h"
 
 #include "hvsparse.h"
 #include "share.h"
@@ -25,6 +26,8 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 static WinIOSBridge *s_shared_bridge = nil;
 
@@ -61,6 +64,8 @@ static _Atomic uint32_t active_output_size;
 @interface WinIOSBridge () {
     BOOL _vmRunning;
     BOOL _wddmRequested;
+    BOOL _rendererLog;
+    double _rendererLogTime;
     BOOL _unpacking;
     double _unpackProgress;
     NSString *_vmStatus;
@@ -668,6 +673,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         return;
     }
 
+    if (_wddmRequested) [self openRendererLog];
+
     _configuredRamMB = ramMB;
     _configuredCPUs = guest_cpu_count(performance_profile());
     [self onPowerStateChanged:nil];
@@ -789,7 +796,36 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     [self notifyChanged];
 }
 
+/* The renderer explains its failures on stderr, which nothing on an iPhone
+   keeps. Save this session's messages next to the status file, and the last
+   session's in case it ended in a crash. */
+- (void)openRendererLog {
+    NSString *path = [[self documentsPath] stringByAppendingPathComponent:@"renderer_log.txt"];
+    NSString *last = [[self documentsPath] stringByAppendingPathComponent:@"renderer_log_last.txt"];
+    rename(path.fileSystemRepresentation, last.fileSystemRepresentation);
+    int fd = open(path.fileSystemRepresentation, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0600);
+    if (fd < 0) return;
+    if (dup2(fd, STDERR_FILENO) == STDERR_FILENO) _rendererLog = YES;
+    close(fd);
+}
+
+- (void)trimRendererLog {
+    struct stat st;
+    if (_rendererLog && !fstat(STDERR_FILENO, &st) && S_ISREG(st.st_mode) && st.st_size > 2 << 20)
+        (void)ftruncate(STDERR_FILENO, 0); /* appending continues at the new end */
+}
+
+- (NSString *)wddmErrorKinds {
+    uint32_t kind[H3_ERROR_KINDS], count[H3_ERROR_KINDS];
+    hv3_error_kinds(kind, count);
+    NSMutableArray<NSString *> *list = [NSMutableArray array];
+    for (int i = 0; i < H3_ERROR_KINDS && kind[i]; i++)
+        [list addObject:[NSString stringWithFormat:@"%04x/%04x*%u", kind[i] >> 16, kind[i] & 0xffffu, count[i]]];
+    return [list componentsJoinedByString:@" "];
+}
+
 - (void)writeDiagnosticsSnapshot {
+    [self trimRendererLog];
     NSString *docs = [self documentsPath];
     NSString *statusFile = [docs stringByAppendingPathComponent:@"boot_status.txt"];
     BOOL running = _vmRunning;
@@ -869,6 +905,12 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     mach_msg_type_number_t memoryCount = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&memory, &memoryCount) != KERN_SUCCESS)
         memory = (task_vm_info_data_t){0};
+    /* Reserved holes count as used, so this is what the kernel can still hand
+       out. Surfaces and heaps start to fail as it nears zero. */
+    uint64_t addressSpan = memory.max_address > memory.min_address ? memory.max_address - memory.min_address : 0;
+    uint64_t addressFree = addressSpan > memory.virtual_size ? addressSpan - memory.virtual_size : 0;
+    uint64_t shared[4];
+    hv3_shared_stats(shared);
     int threadCount = 0;
     thread_act_array_t threads = NULL;
     mach_msg_type_number_t nthreads = 0;
@@ -890,6 +932,11 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"ram_mb: %llu\n"
         @"avail_mem_mb: %llu\n"
         @"app_virtual_mb: %llu\n"
+        @"app_address_free_mb: %llu\n"
+        @"shared_ranges: %llu\n"
+        @"shared_mapped_mb: %llu\n"
+        @"shared_saved_mb: %llu\n"
+        @"renderer_alloc_waits: %llu\n"
         @"app_footprint_mb: %llu\n"
         @"app_regions: %d\n"
         @"app_threads: %d\n"
@@ -954,6 +1001,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"wddm_submits: %llu\n"
         @"wddm_errors: %llu\n"
         @"wddm_last_error: %u\n"
+        @"wddm_error_kinds: %@\n"
         @"usb_touch_reports: %llu\n"
         @"usb_mouse_reports: %llu\n"
         @"usb_timed_reports: %llu\n"
@@ -977,6 +1025,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         _configuredRamMB,
         [self availableMemoryMB],
         (uint64_t)(memory.virtual_size >> 20),
+        addressFree >> 20,
+        shared[0], shared[1] >> 20, shared[2] >> 20, shared[3],
         (uint64_t)(memory.phys_footprint >> 20),
         (int)memory.region_count,
         threadCount,
@@ -1041,6 +1091,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         wddmSubmits,
         wddmErrors,
         running ? hv_winvm_wddm_error() : 0,
+        [self wddmErrorKinds],
         running ? hv_winvm_touch_reports() : 0,
         inputTimes[0],inputTimes[1],inputTimes[2],inputTimes[3],
         kbdReady,
@@ -1052,6 +1103,14 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         hingeDeg,
         pt.width, pt.height, scale];
     [txt writeToFile:statusFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    if (_rendererLog && running && (uptime < _rendererLogTime || uptime - _rendererLogTime >= 5)) {
+        _rendererLogTime = uptime;
+        fprintf(stderr, "winvm: %.0fs free address %llu MB, footprint %llu MB, available %llu MB, metal %llu MB, "
+                "threads %d, shared %llu/%llu MB saved %llu MB, waits %llu, frames %llu, thermal %ld, errors %s\n",
+                uptime, addressFree >> 20, (uint64_t)memory.phys_footprint >> 20, [self availableMemoryMB],
+                metalBytes >> 20, threadCount, shared[0], shared[1] >> 20, shared[2] >> 20, shared[3],
+                displayStats.direct_presented, (long)thermalState, [self wddmErrorKinds].UTF8String);
+    }
     // The dock occupies the USB port, so a PC cannot monitor the session
     // live. Retain the last connected display sample, only aggregate data.
     if (running && screenMode) {
@@ -1064,7 +1123,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         }
         NSString *record=[NSString stringWithFormat:
             @"build=%@\noutput=%ux%u\nguest=%ux%u\nlimit=%u\nmouse=%llu\nreports=%llu\ndelay_us=%llu\nlate=%llu\nshown=%llu\nnotices=%u\nacks=%u\n"
-            @"peak_tenths=%llu\nframes=%llu\nsamples=%llu\nlatency_us=%llu\nlate_display=%llu\ndropped=%llu\ncoalesced=%llu\n",
+            @"peak_tenths=%llu\nframes=%llu\nsamples=%llu\nlatency_us=%llu\nlate_display=%llu\ndropped=%llu\ncoalesced=%llu\nwaiting=%u\n",
             [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"],
             screenMode>>16, screenMode&65535u,w,h,display_frame_limit(thermalState,lowPowerMode),
             inputTimes[0],inputTimes[1],inputTimes[2],inputTimes[3],displayStats.direct_presented,
@@ -1074,7 +1133,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
             displayStats.direct_latency_us-_dockBase.direct_latency_us,
             displayStats.direct_late_33-_dockBase.direct_late_33,
             displayStats.direct_dropped-_dockBase.direct_dropped,
-            displayStats.direct_coalesced-_dockBase.direct_coalesced];
+            displayStats.direct_coalesced-_dockBase.direct_coalesced,
+            atomic_load(&hv_monitor_depth)];
         [record writeToFile:[[self documentsPath] stringByAppendingPathComponent:@"dock_status.txt"]
                  atomically:YES encoding:NSUTF8StringEncoding error:nil];
         [WinDockInput.shared.record writeToFile:[[self documentsPath] stringByAppendingPathComponent:@"dock_input.txt"]

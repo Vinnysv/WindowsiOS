@@ -12,7 +12,13 @@ if [[ ${SANITIZE:-0} == 1 ]]; then cc+=(-fsanitize=address,undefined -fno-saniti
 "${cc[@]}" tests/wddm/resources.c devices/gpu3d_{resources,blobs,transfer}.c -o "$b/resources"
 "${cc[@]}" tests/wddm/device.c devices/gpu3d_*.c devices/{virtio_gpu,virtio,pcie,fb_display}.c -o "$b/device"
 "${cc[@]}" -x c tests/wddm/presentation.c ios/Sources/Native/GpuStats.m -o "$b/presentation"
-for suite in protocol pci aperture resources fences device presentation; do
+cxx=(clang++ -std=c++20 -g -O1 -pthread)
+if [[ ${SANITIZE:-0} == 1 ]]; then cxx+=(-fsanitize=address,undefined -fno-sanitize-recover=all); fi
+"${cxx[@]}" tests/wddm/shared_map.cpp -o "$b/shared_map"
+"${cxx[@]/-fsanitize=address,undefined/-fsanitize=thread}" tests/wddm/shared_map.cpp -o "$b/shared_map_threads"
+"${cc[@]}" tests/wddm/frame_queue.c -o "$b/frame_queue"
+for suite in protocol pci aperture resources fences device presentation frame_queue shared_map shared_map_threads; do
     echo "== $suite"
-    timeout 30 "$b/$suite"
+    # The thread sanitizer needs a fixed address layout.
+    timeout 60 setarch "$(uname -m)" -R "$b/$suite"
 done

@@ -20,15 +20,29 @@ def patch(src):
     dxmt=src/'src/dxmt'
     edit(dxmt/'dxmt_resource_initializer.hpp',[
         ('kResourceInitializerGpuUploadHeapSize = 0x2000000; // 32MB',
-         'kResourceInitializerGpuUploadHeapSize = 0x200000; // 2 MiB per active ring')
+         'kResourceInitializerGpuUploadHeapSize = 0x100000; // 1 MiB per active ring'),
+        ('kResourceInitializerCpuCommandHeapSize = 0x100000; // 1MB',
+         'kResourceInitializerCpuCommandHeapSize = 0x40000; // 256 KiB, flushed when full')
+    ])
+    # Running out of address space used to hand out null heaps, and the next
+    # recorded command crashed the app. Wait for another client to release
+    # some memory instead (dxmt_shared_map.inc).
+    edit(dxmt/'dxmt_resource_initializer.cpp',[
+        ('cpu_command_heap = malloc(cpu_command_heap_size);',
+         'cpu_command_heap = dxmt_host_alloc(cpu_command_heap_size);')
     ])
     edit(dxmt/'dxmt_context.hpp',[
         ('kCommandChunkGPUHeapSize = 0x400000;', 'kCommandChunkGPUHeapSize = 0x80000;'),
-        ('kCommandChunkCPUHeapSize = 0x400000;', 'kCommandChunkCPUHeapSize = 0x100000;')
+        ('kCommandChunkCPUHeapSize = 0x400000;', 'kCommandChunkCPUHeapSize = 0x40000;'),
+        ('      ptr = malloc(kEncodingContextCPUHeapSize);', '      ptr = dxmt_host_alloc(kEncodingContextCPUHeapSize);'),
+        ('#include "airconv_public.h"\n', '#include "airconv_public.h"\nextern "C" void *dxmt_host_alloc(size_t size);\n')
     ])
     edit(dxmt/'dxmt_ring_bump_allocator.hpp',[
-        ('kStagingBlockSize = 0x2000000; // 32MB','kStagingBlockSize = 0x400000; // 4 MiB'),
+        ('kStagingBlockSize = 0x2000000; // 32MB','kStagingBlockSize = 0x100000; // 1 MiB'),
         ('kStagingBlockLifetime = 300;', 'kStagingBlockLifetime = 30;'),
+        ('#include <queue>\n', '#include <queue>\n\nextern "C" int dxmt_alloc_wait(unsigned attempt);\n'
+         'extern "C" void *dxmt_host_alloc(size_t size);\n'),
+        ('    block.ptr = malloc(block_size);', '    block.ptr = dxmt_host_alloc(block_size);'),
         # Let Metal own the memory. In particular a no-copy MTLBuffer
         # requires page-aligned storage and length, which malloc does not
         # promise. Never free Metal-owned contents in the Block destructor.
@@ -47,11 +61,19 @@ def patch(src):
     block.gpu_address = info.gpu_address;''',
          '''    WMTBufferInfo info{};
     info.options = static_cast<WMTResourceOptions>(buffer_info_ & WMTResourceCPUCacheModeWriteCombined);
-    info.memory.set(nullptr);
-    info.length = block_size;
-    block.buffer = device_.newBuffer(info);
-    block.mapped_address = placed_buffer_ ? info.memory.get_accessible_or_null() : nullptr;
-    block.gpu_address = info.gpu_address;'''),
+    for (unsigned attempt = 0;; attempt++) {
+      info.memory.set(nullptr);
+      info.length = block_size;
+      block.buffer = device_.newBuffer(info);
+      block.mapped_address = placed_buffer_ ? info.memory.get_accessible_or_null() : nullptr;
+      block.gpu_address = info.gpu_address;
+      if (block.buffer && (block.mapped_address || !placed_buffer_))
+        break;
+      if (!dxmt_alloc_wait(attempt)) {
+        ERR("Staging allocation failed: ", block_size);
+        break;
+      }
+    }'''),
     ])
     # Keep options for valid private buffers. Retry CPU-visible allocation
     # failures using a plain shared allocation. Do not detach external memory.

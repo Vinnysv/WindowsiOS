@@ -32,6 +32,7 @@ fetch_source "$src" https://github.com/utmapp/dxmt.git "$dxmt"
 python3 "$root/scripts/dxmt_ios_memory.py" "$src"
 python3 "$root/scripts/dxmt_queue_start.py" "$src"
 python3 "$root/scripts/dxmt_overlap.py" "$src"
+python3 "$root/scripts/dxmt_shared_map.py" "$src"
 test "$(git -C "$src" rev-parse HEAD:include/native/directx)" = "$headers"
 grep -Fxq "revision = $dxn" "$src/subprojects/directx-native.wrap"
 fetch_source "$src/include/native/directx" https://github.com/misyltoad/mingw-directx-headers.git "$headers"
@@ -127,7 +128,7 @@ while IFS= read -r dep; do
     esac
 done < <(awk 'NR>1 {print $1}' "$tmp/deps.txt")
 xcrun nm -gU "$file" > "$tmp/symbols.txt"
-for sym in D3D11CreateDevice CreateDXGIFactory1 dxmt_native_abi_version; do
+for sym in D3D11CreateDevice CreateDXGIFactory1 dxmt_native_abi_version dxmt_shared_map dxmt_shared_unmap; do
     grep -q " _$sym$" "$tmp/symbols.txt"
 done
 for name in LICENSE COPYING.LIB LICENSE.OLD; do cp "$src/$name" "$out/dxmt-$name"; done

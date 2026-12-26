@@ -32,6 +32,34 @@ static Handler handler_for(uint32_t op) {
 /* dev_mu serializes command processing. The descriptor chain is already
    popped, but Windows can change its backing while the renderer is running.
    Operate on one aligned copy, including any scatter/gather command tail. */
+/* One VM runs at a time and dev_mu serializes its requests. The status writer
+   only reads, so a count may trail by one. */
+static uint32_t error_kind[H3_ERROR_KINDS], error_count[H3_ERROR_KINDS];
+
+static void note_error(uint32_t kind) {
+    for (unsigned i = 0; i < H3_ERROR_KINDS; i++) {
+        uint32_t seen = __atomic_load_n(&error_kind[i], __ATOMIC_RELAXED);
+        if (seen && seen != kind) continue;
+        __atomic_fetch_add(&error_count[i], 1, __ATOMIC_RELAXED);
+        __atomic_store_n(&error_kind[i], kind, __ATOMIC_RELEASE);
+        return;
+    }
+}
+
+void hv3_error_kinds(uint32_t kind[H3_ERROR_KINDS], uint32_t count[H3_ERROR_KINDS]) {
+    for (unsigned i = 0; i < H3_ERROR_KINDS; i++) {
+        kind[i] = __atomic_load_n(&error_kind[i], __ATOMIC_ACQUIRE);
+        count[i] = __atomic_load_n(&error_count[i], __ATOMIC_RELAXED);
+    }
+}
+
+void hv3_errors_reset(void) {
+    for (unsigned i = 0; i < H3_ERROR_KINDS; i++) {
+        __atomic_store_n(&error_kind[i], 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&error_count[i], 0, __ATOMIC_RELAXED);
+    }
+}
+
 int hv3_control(Hv3 *g, const HvVirtqElem *elem) {
     if (!g || !g->v || !elem) return 0;
     __atomic_fetch_add(&g->commands, 1, __ATOMIC_RELAXED);
@@ -142,12 +170,14 @@ done:
         // Diagnostic metadata only. Never export payloads, IDs or pointers.
         g->last_error = ((request.op & 0xffffu) << 16) |
                         (written == sizeof reply + len ? reply.op : 0xfffeu);
+        note_error(g->last_error);
         __atomic_fetch_add(&g->errors, 1, __ATOMIC_RELAXED);
     }
     return (int)written;
 
 malformed:
     g->last_error = 0xffffu;
+    note_error(g->last_error);
     __atomic_fetch_add(&g->errors, 1, __ATOMIC_RELAXED);
     return 0;
 }

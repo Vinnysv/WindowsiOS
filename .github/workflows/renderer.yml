@@ -2,12 +2,26 @@ name: Build iOS VirtIO renderer
 on:
   push:
     branches: [cpu-scaling]
-    paths: ['.github/workflows/renderer.yml','scripts/build_wddm_virgl.sh','scripts/guard_neptune_maps.py','scripts/neptune_poll.*']
+    paths: ['.github/workflows/renderer.yml','scripts/build_wddm_virgl.sh','scripts/guard_neptune_maps.py','scripts/neptune_poll.*','scripts/virgl_shared_map.py','scripts/dxmt_shared_map.inc','tests/wddm/shared_metal.mm']
   workflow_dispatch:
 permissions:
   contents: read
   actions: read
 jobs:
+  shared-surfaces:
+    if: github.event.repository.private == false
+    runs-on: macos-26
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Share one mapping between Metal clients
+        run: |
+          clang++ -std=c++20 -fobjc-arc -g -O1 -framework Foundation -framework Metal tests/wddm/shared_metal.mm -o shared_metal
+          MTL_DEBUG_LAYER=1 ./shared_metal
+          ./shared_metal
+          clang++ -std=c++20 -g -O1 -fsanitize=address,undefined tests/wddm/shared_map.cpp -o shared_map && ./shared_map
   renderer:
     if: github.event.repository.private == false
     runs-on: macos-26-intel

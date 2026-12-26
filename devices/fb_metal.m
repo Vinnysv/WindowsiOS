@@ -14,6 +14,7 @@
 #include "fb_display.h"
 #if TARGET_OS_IPHONE
 #include "fb_damage.h"
+#include "frame_queue.h"
 #include "gpu_preview.h"
 #include "gpu_stats.h"
 #if HV_WDDM
@@ -139,6 +140,8 @@ static NSString *const kDesktopShaderSource =
     _Atomic bool refreshAvailable;
     _Atomic bool direct; // each flip is presented as it arrives
     _Atomic bool missed;
+    BOOL monitor; // under the presenter lock
+    HvFrameQueue frames;
 #endif
 #endif
 }
@@ -150,6 +153,10 @@ static NSString *const kDesktopShaderSource =
 - (void)requestTick;
 #endif
 @end
+
+#if TARGET_OS_IPHONE && HV_WDDM
+_Atomic uint32_t hv_monitor_depth;
+#endif
 
 @implementation HvFbMetalPresenter
 
@@ -200,6 +207,25 @@ static NSString *const kDesktopShaderSource =
     });
 }
 
+// A flip that finds no place waits for the next report, then takes the latest
+// picture. A lost report frees every place after 100 ms.
+- (BOOL)monitorIsFull {
+    if (hv_frames_waiting(&frames) < hv_frames_depth(&frames)) return NO;
+    if (CACurrentMediaTime() - lastFrameTime > 0.1) {
+        hv_frames_reset(&frames);
+        return NO;
+    }
+    atomic_store(&missed, true);
+    return hv_frames_waiting(&frames) >= hv_frames_depth(&frames); // or one was just shown
+}
+
+- (void)monitorShowed:(uint64_t)ticket submitted:(CFTimeInterval)time counted:(BOOL)counted {
+    double trip = (CACurrentMediaTime() - time) * 1e6;
+    if (hv_frames_shown(&frames, ticket, counted && trip > 0 && trip < 1e6 ? (uint32_t)trip : 0) &&
+        atomic_exchange(&missed, false)) [self requestTick];
+    atomic_store(&hv_monitor_depth, hv_frames_depth(&frames));
+}
+
 - (void)screenRefresh:(CADisplayLink *)sender {
     if (sender == displayLink && atomic_load_explicit(&linkRate, memory_order_acquire)) {
         // If this tick finds no new Windows frame, keep the opportunity
@@ -235,11 +261,10 @@ static NSString *const kDesktopShaderSource =
     // Keep the legacy framebuffer and preview at their original ceiling.
     // A successful native flip switches to panel-paced callbacks.
     unsigned hz = layer && lastDesktopFrame && rate >= 60 ? rate : 0;
-    // A monitor's layer has two drawables, one on screen and one to draw in.
-    // Waiting for the free one already paces it to that monitor, so Windows'
-    // own flips drive it and the phone's display link stays out of the way.
-    // The timer only catches what no flip announces.
-    BOOL push = hz && layer.maximumDrawableCount == 2;
+    // The phone's display link does not follow a monitor. Windows' own flips
+    // drive that layer, paced by the frames it reports as shown. The timer
+    // only catches what no flip announces.
+    BOOL push = hz && monitor;
     atomic_store(&direct, push);
     [self syncDisplayLink:push ? 0 : hz];
     if (push) rate = 30;
@@ -282,6 +307,8 @@ static NSString *const kDesktopShaderSource =
 #if TARGET_OS_IPHONE
     ++targetID;
 #if HV_WDDM
+    monitor = [newLayer.name isEqualToString:@"monitor"];
+    hv_frames_reset(&frames);
     atomic_store_explicit(&idle, true, memory_order_release);
     if (!newLayer) [self syncDisplayLink:0];
 #endif
@@ -478,6 +505,10 @@ static NSString *const kDesktopShaderSource =
                 os_unfair_lock_unlock(&lock);
                 return;
             }
+            if (monitor && [self monitorIsFull]) {
+                os_unfair_lock_unlock(&lock);
+                return;
+            }
             if (!resized && atomic_load_explicit(&linkRate,memory_order_relaxed) &&
                 !atomic_exchange_explicit(&refreshAvailable,false,memory_order_acq_rel)) {
                 os_unfair_lock_unlock(&lock);
@@ -593,6 +624,11 @@ static NSString *const kDesktopShaderSource =
             os_unfair_lock_unlock(&lock);
             return;
         }
+#if HV_WDDM
+        BOOL queues = native && monitor;
+        uint64_t ticket = queues ? hv_frames_submit(&frames) : 0;
+        CFTimeInterval submitted = CACurrentMediaTime();
+#endif
         atomic_fetch_or_explicit(&inFlight, mask, memory_order_relaxed);
         [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
 #if HV_WDDM
@@ -615,6 +651,7 @@ static NSString *const kDesktopShaderSource =
             glink_stats_presented(presented.presentedTime, preview);
 #if HV_WDDM
             if (newFlip) glink_stats_scanout(published, presented.presentedTime, skipped);
+            if (queues) [self monitorShowed:ticket submitted:submitted counted:presented.presentedTime > 0];
 #endif
         }];
         [cb presentDrawable:drawable];

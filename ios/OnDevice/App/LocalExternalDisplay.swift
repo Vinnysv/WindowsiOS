@@ -38,7 +38,7 @@ private final class ExternalWindowsCanvas: UIView {
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
         metalLayer.contentsGravity = .resizeAspect
-        metalLayer.maximumDrawableCount = 2 // no frame waits behind another
+        metalLayer.name = "monitor" // presented as Windows flips, see fb_metal.m
         NotificationCenter.default.addObserver(self, selector: #selector(screenModeChanged),
                                                name: UIScreen.modeDidChangeNotification, object: nil)
     }
