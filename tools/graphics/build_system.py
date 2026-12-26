@@ -1,4 +1,4 @@
-"""Compile the Windows GPU probe and the consent-based driver installer."""
+"""Compile the read-only Windows adapter probes for ARM64 and x64."""
 from pathlib import Path
 import argparse, hashlib, struct, subprocess
 
@@ -20,4 +20,3 @@ def build(name,src,arch,libs):
     print(name,h)
 for arch,suffix in [('aarch64','ARM64'),('x86_64','x64')]:
     build('AdapterProbe-'+suffix,'adapter_probe.cpp',arch,['-ld3d11','-ldxgi','-ld3dcompiler_47','-luuid'])
-build('Setup3D','driver_setup.cpp','aarch64',['-lsetupapi','-lbcrypt'])

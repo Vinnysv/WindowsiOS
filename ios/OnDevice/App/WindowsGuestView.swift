@@ -46,7 +46,7 @@ struct WindowsGuestView: View {
                     ? " A Windows 3D display frame is available. Turn off Show Firmware Display to view it."
                     : " A Windows 3D display frame is available. Individual apps may still use software rendering.")
             }
-            return status + " Waiting for a Windows display frame. For first setup, open Setup3D.exe from Shared Files in Windows."
+            return status + " Waiting for a Windows display frame. Make a restore point before installing the signed ARM64X driver through Windows Device Manager. This experimental driver adds a system service and changes GPU timeout and preemption settings in Windows. The VM could freeze."
         }
     }
 
@@ -332,6 +332,10 @@ struct WindowsGuestView: View {
             Button("Shared Files", systemImage: "arrow.left.arrow.right") { showingSharedFiles = true }
             Button("Ctrl Alt Del", systemImage: "keyboard") { WinIOSBridge.shared.sendCtrlAltDel() }
             if wants3D {
+                Button("Open Device Manager", systemImage: "display") {
+                    sendDisplayCommand("devmgmt.msc")
+                }
+                .disabled(!vm.usbKeyboardReady || displayCommandTask != nil || display3D.renderer <= 0)
                 Button {
                     refresh3DStatus()
                     showing3DStatus = true

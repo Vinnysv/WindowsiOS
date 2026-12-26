@@ -51,8 +51,6 @@ jobs:
             build/bench/MetalBench.exe
             build/bench/MetalBench-SHA256.txt
             build/bench/AdapterProbe-*
-            build/bench/Setup3D.exe
-            build/bench/Setup3D-SHA256.txt
             build/bench/WorldLoad.class
             build/bench/Touch-SHA256.txt
             build/bench/*.cmd
