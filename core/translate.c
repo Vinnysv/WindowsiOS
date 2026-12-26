@@ -1515,6 +1515,10 @@ static int translate_msr_inline(Emit *e, uint32_t insn, uint64_t pc) {
 #define COMMPAGE_TIMEBASE_OFFSET 0xfffffc088ull
 #define COMMPAGE_TIMEBASE_TYPE   0xfffffc090ull
 static int translate_counter(Emit *e, uint32_t insn, uint64_t pc, int physical) {
+#if !defined(__APPLE__)
+    // Linux has no Darwin commpage. Use the ordinary system-register helper.
+    return 0;
+#endif
     static int type = -1;
     if (type < 0) type = *(volatile uint8_t *)(uintptr_t)COMMPAGE_TIMEBASE_TYPE;
     if (type == 0) return 0; /* the kernel's own path: leave it to the helper */

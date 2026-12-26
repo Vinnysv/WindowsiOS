@@ -174,7 +174,25 @@ int main(void) {
             seed_cpu(&init, i + 11, (uint64_t)(uintptr_t)stack + STACK_SIZE / 2);
             init.x[0] = (uint64_t)(uintptr_t)data;
             data_seed = i + 3;
-            run_native(p, &init, &native, reset_data);
+            uint64_t dczid;
+            __asm__ volatile("mrs %0, dczid_el0" : "=r"(dczid));
+            if (!strcmp(p->name, "dczva") && (dczid & 31) != 4) {
+                // Some ARM hosts and QEMU have a different DC ZVA granule.
+                // The guest always advertises 64 bytes. Use an independent
+                // byte-for-byte oracle for this case on those hosts.
+                reset_data();
+                native = init;
+                native.x[1] = init.x[0] + 100;
+                native.x[6] = init.x[0] + 4096 + 7;
+                native.x[15] = init.x[0] + 8192;
+                memset(data + 64, 0, 64);
+                memset(data + 4096, 0, 64);
+                memset(data + 8192, 0, 64);
+                native.x[2] = native.x[3] = 0;
+                memcpy(&native.x[4], data + 128, 8);
+            } else {
+                run_native(p, &init, &native, reset_data);
+            }
             memcpy(native_data, data, DATA_SIZE);
             reset_data();
             m.stat_slow_mem = 0;
