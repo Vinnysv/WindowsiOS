@@ -1,0 +1,19 @@
+name: ARM64 translator checks
+on:
+  push:
+    branches: [cpu-scaling]
+    paths: ['.github/workflows/armtest.yml', 'core/**', 'host/enter.S', 'tests/**', 'tools/bench/bench.cpp']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    if: github.event.repository.private == false
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Run native comparisons and engine regressions
+        run: bash tests/arm64/run.sh
