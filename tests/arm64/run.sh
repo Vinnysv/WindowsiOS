@@ -1,10 +1,17 @@
 #!/usr/bin/env bash
 set -euo pipefail
-test "$(uname -m)" = aarch64
+run=()
+cross=()
+if [[ "$(uname -m)" != aarch64 ]]; then
+    sysroot="${ARM_TEST_SYSROOT:-$HOME/.cache/windowsios-test/arm64-root}"
+    cross=(-DHV_TEST_QEMU --target=aarch64-linux-gnu "--sysroot=$sysroot" "--gcc-toolchain=$sysroot/usr" -isystem "$sysroot/usr/aarch64-linux-gnu/include")
+    run=(qemu-aarch64 -cpu max -L "$sysroot/usr/aarch64-linux-gnu")
+fi
 ulimit -s 65536
+ulimit -c 0
 python3 tests/arm64/prepare.py
 b=build/armtest
-flags=(-D_GNU_SOURCE -Itests/arm64 -Icore -Ihost -Itests "-I$b" -O2 -g -pthread -march=armv8.4-a -std=gnu11 -Wno-format)
+flags=("${cross[@]}" -D_GNU_SOURCE -Itests/arm64 -Icore -Ihost -Itests "-I$b" -O2 -g -pthread -march=armv8.4-a -std=gnu11 -Wno-format)
 objs=()
 for file in core/{classify,operands,translate,mmu,memop,exception,sysreg,machine}.c "$b/dispatch.c" tests/arm64/region.c "$b/enter.S" "$b/harness.S"; do
     opts=()
@@ -26,10 +33,10 @@ for name in classify operand; do
 done
 for suite in classify operand jit mem mmu exc; do
     echo "== $suite"
-    timeout 25 "$b/$suite" > "$b/$suite.txt" || { tail -60 "$b/$suite.txt";exit 1; }
+    timeout 25 "${run[@]}" "$b/$suite" > "$b/$suite.txt" || { tail -60 "$b/$suite.txt";exit 1; }
     tail -2 "$b/$suite.txt"
 done
 for shape in 00 01 10 11; do
     echo "== groups,superblocks $shape"
-    HV_GROUPS=${shape:0:1} HV_SUPERBLOCKS=${shape:1:1} timeout 30 "$b/bench"
+    HV_GROUPS=${shape:0:1} HV_SUPERBLOCKS=${shape:1:1} timeout 30 "${run[@]}" "$b/bench"
 done

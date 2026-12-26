@@ -40,10 +40,10 @@ extern "C" u32 bench_terrain(){
     return sum;
 }
 """)
-subprocess.run(["clang++","-S","-O2","-ffixed-x18","-fno-stack-protector","-fno-exceptions",
+subprocess.run(["clang++","--target=aarch64-linux-gnu","-S","-O2","-ffixed-x18","-fno-stack-protector","-fno-exceptions",
                 "-ffreestanding","-fno-builtin","-fno-unwind-tables","-fno-asynchronous-unwind-tables",
                 out/"tile.cpp","-o",out/"tile.s"],check=True)
-text=(out/"tile.s").read_text()
+text=(out/"tile.s").read_text().replace("memset","terrain_zero")
 text=re.sub(r'^\s*\.section\s+\.rodata.*$', '\n.text',text,flags=re.M)
 text=text.split('.section\t".note.GNU-stack"')[0]
 bench=(out/"bench_programs.S").read_text()
@@ -61,7 +61,7 @@ test=test.replace('m.chain = 1;', '''m.chain = 1;
     if(getenv("HV_SUPERBLOCKS"))hv_knob[HV_K_SUPERBLOCKS]=atoi(getenv("HV_SUPERBLOCKS"));''')
 test=test.replace('failed += bad;', '''if (!strcmp(p->name,"terrain")) {
             if (jit.x[0] != native.x[0]) return 1;
-            printf("terrain checksum %llu, JIT bytes %zu\\\\n",(unsigned long long)jit.x[0],m.jit.used*4);
+            printf("terrain checksum %llu, JIT bytes %zu\\n",(unsigned long long)jit.x[0],m.jit.used*4);
         }
         failed += bad;''')
 (out/"test_bench.c").write_text(test)
