@@ -84,7 +84,7 @@ for layout in 0 1; do
 done
 HV_TLBT=0 HV_DENSE_READ=1 run_suite mmu
 if [[ ${COMPARE_FROZEN:-0} == 1 && -z "${run[*]}" ]]; then
-    for version in 108 109; do
+    for version in 108 109 112; do
         ref="build/reference$version"
         mkdir -p "$ref"
         cp -R "build/frozen$version"/{core,host,devices} tests tools "$ref/"
@@ -93,7 +93,8 @@ if [[ ${COMPARE_FROZEN:-0} == 1 && -z "${run[*]}" ]]; then
     done
     python3 tests/arm64/compare.py "$b/bench" "$b/bench109"
     python3 tests/arm64/compare_io.py "$b"
-    python3 tests/arm64/cpu_guard.py "$b"
+    python3 tests/arm64/graphics_control.py "$b"
+    python3 tests/arm64/cpu_guard.py "$b" 112
 else
     run_suite parallel
     HV_REQUIRE_PROFILE=1 run_suite fragment

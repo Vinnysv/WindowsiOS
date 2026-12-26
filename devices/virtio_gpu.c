@@ -171,7 +171,9 @@ static uint32_t attach_backing(HvVirtio *v, const HvVirtqElem *elem, GpuResource
     if (!count || count > GPU_MAX_BACKING_ENTRIES || res->backing) return GPU_ERR_PARAMETER;
     GpuBacking *spans = calloc(count, sizeof *spans);
     if (!spans) return GPU_ERR_OUT_OF_MEMORY;
-    uint32_t total = 0;
+    uint32_t total = 0, used = 0;
+    HvRam *last_ram = NULL;
+    uint64_t last_end = 0;
     for (uint32_t i = 0; i < count; i++) {
         struct { uint64_t address; uint32_t length, padding; } entry;
         uint32_t offset = sizeof(GpuHeader) + 8 + i * sizeof entry;
@@ -181,12 +183,22 @@ static uint32_t attach_backing(HvVirtio *v, const HvVirtqElem *elem, GpuResource
             free(spans);
             return GPU_ERR_PARAMETER;
         }
-        const uint8_t *bytes = hv_phys_ptr(v->m, entry.address, entry.length);
-        if (!bytes) {
+        HvRam *ram = hv_ram_lookup(v->m, entry.address);
+        if (!ram || !ram->host || entry.length > ram->size - (entry.address - ram->pa)) {
             free(spans);
             return GPU_ERR_PARAMETER;
         }
-        spans[i] = (GpuBacking){bytes, total, entry.length};
+        /* Coalesce physical runs only within the same RAM allocation. Two
+           host mappings can be adjacent without being one C object. Keep
+           read-only entries separate, as on the original read path. */
+        if (ram == last_ram && !ram->readonly && entry.address == last_end) {
+            spans[used - 1].length += entry.length;
+        } else {
+            const uint8_t *bytes = ram->host + (entry.address - ram->pa);
+            spans[used++] = (GpuBacking){bytes, total, entry.length};
+        }
+        last_ram = ram;
+        last_end = entry.address + entry.length;
         total += entry.length;
     }
     if (total < (size_t)res->width * res->height * 4) {
@@ -194,7 +206,7 @@ static uint32_t attach_backing(HvVirtio *v, const HvVirtqElem *elem, GpuResource
         return GPU_ERR_PARAMETER;
     }
     res->backing = spans;
-    res->backing_count = count;
+    res->backing_count = used;
     res->backing_size = total;
     return GPU_OK;
 }
@@ -208,19 +220,43 @@ static const uint8_t *pixel_at(const GpuResource *res, uint32_t x, uint32_t y) {
     return res->pixels + ((size_t)y * res->width + x) * 4;
 }
 
+/* Logical backing offsets are contiguous and sorted even if the guest
+   pages are shuffled. Common neighboring rows stay in the same run or
+   advance by one. Seek directly on a large skip between dirty rows. */
+static uint32_t backing_seek(const GpuResource *res, uint32_t index, uint32_t pos) {
+    const GpuBacking *spans = res->backing;
+    uint32_t hi = res->backing_count;
+    if (index < hi && pos < spans[index].offset + spans[index].length) return index;
+    if (index < hi) index++;
+    if (index < hi && pos < spans[index].offset + spans[index].length) return index;
+    while (index < hi) {
+        uint32_t mid = index + (hi - index) / 2;
+        if (pos >= spans[mid].offset + spans[mid].length) index = mid + 1;
+        else hi = mid;
+    }
+    return index;
+}
+
 static uint32_t transfer(const GpuResource *res, GpuRect r, uint64_t offset) {
     if (!valid_rect(res, r) || !res->backing || offset >= res->backing_size) return GPU_ERR_PARAMETER;
     uint32_t stride = res->width * 4, row_bytes = r.width * 4;
     if (offset + (uint64_t)(r.height - 1) * stride + row_bytes > res->backing_size)
         return GPU_ERR_PARAMETER;
+    /* A full-width transfer has no gap between rows. The backing budget
+       check above also bounds this product. Keep the resource snapshot
+       separate from scanout until an explicit flush. */
+    uint32_t rows = r.height;
+    if (row_bytes == stride) {
+        row_bytes *= rows;
+        rows = 1;
+    }
     uint32_t index = 0;
-    for (uint32_t row = 0; row < r.height; row++) {
+    for (uint32_t row = 0; row < rows; row++) {
         uint32_t pos = (uint32_t)offset + row * stride;
         uint8_t *target = res->pixels + (size_t)(r.y + row) * stride + r.x * 4;
         uint32_t left = row_bytes;
+        index = backing_seek(res, index, pos);
         while (left) {
-            while (index < res->backing_count &&
-                   pos >= res->backing[index].offset + res->backing[index].length) index++;
             if (index == res->backing_count) return GPU_ERR_PARAMETER;
             const GpuBacking *span = &res->backing[index];
             uint32_t start = pos - span->offset;
@@ -230,6 +266,7 @@ static uint32_t transfer(const GpuResource *res, GpuRect r, uint64_t offset) {
             pos += bytes;
             target += bytes;
             left -= bytes;
+            if (left) index++;
         }
     }
     return GPU_OK;

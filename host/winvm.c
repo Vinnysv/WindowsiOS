@@ -19,6 +19,9 @@
 #include "dispatch.h"
 #include "net_slirp.h"
 #include "share.h"
+#if TARGET_OS_IPHONE
+#include "gpu_link.h"
+#endif
 
 static HvMachine m;
 static HvCpu cpus[HV_MAX_CPUS];
@@ -215,6 +218,14 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
         }
     }
     if (board.net && !c->no_net) {
+#if TARGET_OS_IPHONE
+        /* share_sock is an app-private temporary path, outside Documents.
+           Use a sibling even if the shared-folder server did not start. */
+        char gpu_path[256];
+        int n = c->share_sock && *c->share_sock
+            ? snprintf(gpu_path, sizeof gpu_path, "%s.g", c->share_sock) : -1;
+        hv_net_set_gpu_socket(n > 0 && (size_t)n < sizeof gpu_path ? gpu_path : NULL);
+#endif
         if (hv_net_attach(&m, board.net) == 0) net_on = 1;
         else fprintf(stderr, "winvm: user-mode SLIRP networking unavailable\n");
     }
@@ -298,6 +309,9 @@ int hv_winvm_run_cpu0(void) {
         hv_winvm_flush_disks();
         /* PSCI SYSTEM_RESET sets halted == 2: perform warm reboot without tearing down RAM/JIT! */
         if (cpus[0].halted == 2 && !atomic_load(&stop_requested)) {
+#if TARGET_OS_IPHONE
+            glink_reset();
+#endif
             fprintf(stderr, "winvm: guest requested PSCI SYSTEM_RESET — rebooting...\n");
             join_secondaries();
             /* Reset GIC, ITS, PCIe, and pflash state for warm reboot */
@@ -337,6 +351,9 @@ int hv_winvm_run_cpu0(void) {
             continue;
         }
         atomic_store(&stop_requested, 1);
+#if TARGET_OS_IPHONE
+        glink_set_active(0);
+#endif
         if (kicker_started) {
             pthread_join(kicker, NULL);
             kicker_started = 0;
@@ -376,6 +393,9 @@ void hv_winvm_start(int spawn_cpu0, void (*on_exit)(int reason)) {
 
 void hv_winvm_stop(void) {
     atomic_store(&stop_requested, 1);
+#if TARGET_OS_IPHONE
+    glink_set_active(0);
+#endif
     hv_audio_shutdown();
     for (int i = 0; i < ncpus; i++) cpus[i].halted = 3;
     hv_machine_kick_all(&m);

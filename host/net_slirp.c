@@ -9,6 +9,10 @@
    when the guest has posted receive buffers. */
 #include "net_slirp.h"
 #include "share.h"
+#if TARGET_OS_IPHONE
+#include "gpu_link.h"
+#include <sys/un.h>
+#endif
 
 #include <arpa/inet.h>
 #include <errno.h>
@@ -63,6 +67,32 @@ static int npfd;
 uint64_t hv_net_tx_frames, hv_net_rx_frames;
 
 static char share_socket[256];
+#if TARGET_OS_IPHONE
+static char gpu_socket[sizeof(((struct sockaddr_un *)0)->sun_path)];
+
+void hv_net_set_gpu_socket(const char *path) {
+    /* Never truncate a path: it could alias the independent share socket. */
+    gpu_socket[0] = 0;
+    if (path && *path && strlen(path) < sizeof gpu_socket)
+        memcpy(gpu_socket, path, strlen(path) + 1);
+}
+
+static void attach_gpu_route(void) {
+    if (!gpu_socket[0]) return;
+    struct in_addr addr;
+    /* slirp routes a guest destination directly to a sandbox-local socket.
+       No TCP listener, host forwarding, or dependency on the share server. */
+    if (glink_start(gpu_socket) != 0) {
+        fprintf(stderr, "winvm: GPU listener unavailable\n");
+        return;
+    }
+    if (inet_pton(AF_INET, GLINK_ADDR, &addr) != 1 ||
+        slirp_add_unix(slirp, gpu_socket, &addr, GLINK_PORT) != 0) {
+        fprintf(stderr, "winvm: GPU route unavailable\n");
+        glink_stop();
+    }
+}
+#endif
 
 typedef struct FwdReq {
     int host_port, guest_port;
@@ -424,6 +454,9 @@ void hv_net_detach(void) {
     atomic_store(&stopping, true);
     notify(NULL);
     pthread_join(worker, NULL);
+#if TARGET_OS_IPHONE
+    glink_stop();
+#endif
     slirp_cleanup(slirp);
     slirp = NULL;
     close_wake_pipe();
@@ -475,8 +508,14 @@ int hv_net_attach(HvMachine *m, HvVirtioNet *n) {
         inet_pton(AF_INET, HV_SHARE_ADDR, &addr);
         if (slirp_add_unix(slirp, share_socket, &addr, 80) != 0) fprintf(stderr, "hengevm: net: no route to the shared folder\n");
     }
+#if TARGET_OS_IPHONE
+    attach_gpu_route();
+#endif
     atomic_store(&stopping, false);
     if (pthread_create(&worker, NULL, net_thread, NULL) != 0) {
+#if TARGET_OS_IPHONE
+        glink_stop();
+#endif
         slirp_cleanup(slirp);
         slirp = NULL;
         close_wake_pipe();

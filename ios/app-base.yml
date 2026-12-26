@@ -24,6 +24,10 @@ targetTemplates:
           - "Resources/**"
       - path: Sources/Resources/henge-jit.js
         buildPhase: resources
+      # Ship the fixed GPU bridge shader as text, leaving Xcode's default
+      # Metal library untouched. Regenerate with tools/graphics/prepare_ios.py.
+      - path: Sources/Resources/graphics.metal.txt
+        buildPhase: resources
     info:
       properties:
         LSRequiresIPhoneOS: true
@@ -49,6 +53,7 @@ targetTemplates:
       base:
         CODE_SIGN_STYLE: Automatic
         CODE_SIGN_IDENTITY: "Apple Development"
+        CLANG_CXX_LANGUAGE_STANDARD: "c++17"
         TARGETED_DEVICE_FAMILY: "1,2"
         SWIFT_OBJC_BRIDGING_HEADER: $(PROJECT_DIR)/Sources/Native/WindowsiOS-Bridging-Header.h
         HEADER_SEARCH_PATHS:

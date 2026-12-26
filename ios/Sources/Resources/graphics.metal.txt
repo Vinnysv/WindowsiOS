@@ -1,0 +1,41 @@
+
+#include <metal_stdlib>
+using namespace metal;
+struct Vertex { float4 p,n,c; };
+struct Out { float4 pos [[position]]; float4 tint; float2 uv; };
+vertex Out vs(uint id [[vertex_id]],device const Vertex* vertices [[buffer(0)]],
+              constant float4 &t [[buffer(1)]]) {
+    Vertex v=vertices[id]; Out o;
+
+    float3 p=v.p.xyz;
+    float3 n=v.n.xyz;
+    if (t.z<0.5) {
+        float x=p.x*t.x+p.z*t.y;
+        float z=p.z*t.x-p.x*t.y;
+        float light=.36+.64*saturate(dot(n,float3(.36,.8,-.48)));
+        float depth=.5+z*.4-p.y*.25;
+        o.pos=float4(x*1.14,(p.y-.11)*1.59+z*1.01,depth,1.);
+        o.tint=float4(v.c.rgb*light*(1.-.27*depth),1.);
+    } else {
+        o.pos=float4(p.x,p.y+(t.z<1.5?t.w:0.),0.,1.);
+        o.tint=v.c;
+    }
+    o.uv=float2(v.p.w,v.n.w);
+    return o;
+
+}
+fragment float4 ps(Out v [[stage_in]],texture2d<float> tex [[texture(0)]]) {
+    constexpr sampler s(filter::linear,address::clamp_to_edge);
+    return tex.sample(s,v.uv)*v.tint;
+}
+kernel void simulate(uint id [[thread_position_in_grid]],device const float4 *src [[buffer(0)]],
+                     device float4 *dst [[buffer(1)]]) {
+    float4 x=src[id];
+
+    for (uint i=0;i<32;i++) {
+        float a=.87*x.x-.31*x.y, b=.31*x.x+.87*x.y;
+        x=float4(a+.016*x.z,b+.016*x.w,.991*x.z+.011,.987*x.w+.013);
+    }
+
+    dst[id]=x;
+}

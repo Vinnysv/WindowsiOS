@@ -1,10 +1,14 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #import "winios_bridge.h"
+#include "gpu_stats.h"
 
 #include "hvsparse.h"
 #include "share.h"
 #include "winios_jit.h"
 #include "winvm.h"
+#if TARGET_OS_IPHONE
+#include "gpu_link.h"
+#endif
 
 #import <AVFoundation/AVFoundation.h>
 #import <GameController/GameController.h>
@@ -180,6 +184,9 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     (void)note;
     _displaySuspended = YES;
     if (_vmRunning) {
+#if TARGET_OS_IPHONE
+        glink_set_active(0);
+#endif
         if (_gameController) {
             const HvGamepadState neutral = {.hat = HV_GAMEPAD_CENTERED_HAT};
             hv_winvm_gamepad(&neutral);
@@ -198,6 +205,9 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         _displaySuspended = NO;
         [self bindMetalLayer:_pendingLayer];
     }
+#if TARGET_OS_IPHONE
+    if (_vmRunning) glink_set_active(1);
+#endif
     [self onGameControllersChanged:nil];
 }
 
@@ -574,6 +584,9 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     }
 
     _vmRunning = YES;
+#if TARGET_OS_IPHONE
+    glink_set_active(!_displaySuspended && UIApplication.sharedApplication.applicationState == UIApplicationStateActive);
+#endif
     [self sendGamepadState:_gameController.extendedGamepad];
     _bootStartTime = CFAbsoluteTimeGetCurrent();
     _diagTickCount = 0;
@@ -648,6 +661,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     uint32_t w = 0, h = 0;
     if (running && hv_winvm_display_size(&w, &h) != 0) w = h = 0;
     uint64_t frames = [self presentedFrames];
+    GLDisplayStats displayStats = glink_stats_snapshot();
 
     int kbdReady = 0, tabReady = 0;
     uint64_t usbDelivered = 0;
@@ -726,6 +740,16 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"display_limit_hz: %u\n"
         @"fb_size: %ux%u\n"
         @"frames_presented: %llu\n"
+        @"gpu_upload_bytes: %llu\n"
+        @"gpu_upload_frames: %llu\n"
+        @"gpu_submitted: %llu\n"
+        @"gpu_presented: %llu\n"
+        @"gpu_preview_submitted: %llu\n"
+        @"gpu_preview_presented: %llu\n"
+        @"gpu_late_intervals: %llu\n"
+        @"gpu_present_intervals: %llu\n"
+        @"gpu_interval_us: %llu\n"
+        @"gpu_missing_present_time: %llu\n"
         @"usb_kbd_ready: %d\n"
         @"usb_tab_ready: %d\n"
         @"usb_delivered: %llu\n"
@@ -774,6 +798,16 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         display_frame_limit(thermalState, lowPowerMode),
         w, h,
         frames,
+        displayStats.upload_bytes,
+        displayStats.upload_frames,
+        displayStats.submitted,
+        displayStats.presented,
+        displayStats.preview_submitted,
+        displayStats.preview_presented,
+        displayStats.late_intervals,
+        displayStats.present_intervals,
+        displayStats.interval_us,
+        displayStats.missing_present_time,
         kbdReady,
         tabReady,
         usbDelivered,

@@ -2,7 +2,7 @@ name: ARM64 translator checks
 on:
   push:
     branches: [cpu-scaling]
-    paths: ['.github/workflows/armtest.yml', 'core/**', 'host/enter.S', 'host/disk.*', 'devices/gicv3.*', 'devices/nvme*', 'devices/pcie.*', 'tests/**', 'tools/bench/bench.cpp']
+    paths: ['.github/workflows/armtest.yml', 'core/**', 'host/enter.S', 'host/disk.*', 'host/gpu*', 'devices/gicv3.*', 'devices/nvme*', 'devices/pcie.*', 'devices/fb*', 'devices/virtio_gpu.*', 'tests/**', 'tools/bench/bench.cpp', 'tools/graphics/link*']
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,6 +15,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
+      - name: Validate graphics protocol and display changes
+        run: bash tests/gpu/run.sh
       - name: Check out the build 108 engine for comparison
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -27,6 +29,12 @@ jobs:
           persist-credentials: false
           ref: 474474948b0d057a32b968b19ca9f9f3e47b8e27
           path: build/frozen109
+      - name: Check out the build 112 graphics control
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          ref: 3e7106bedb62f2859917e241a1690afba0fda45c
+          path: build/frozen112
       - name: Run native comparisons and engine regressions
         env:
           COMPARE_FROZEN: '1'

@@ -1,4 +1,4 @@
-"""Check CPU throughput on the Windows-compiled fixture against build 109."""
+"""Check CPU throughput on the Windows-compiled fixture against a frozen build."""
 import os
 from pathlib import Path
 import statistics
@@ -6,6 +6,8 @@ import subprocess
 import sys
 
 folder = Path(sys.argv[1]).resolve()
+baseline = sys.argv[2] if len(sys.argv)>2 else "109"
+if baseline not in ("109","112"): raise ValueError("Unknown baseline")
 env = dict(os.environ, HV_CPU_GUARD="1")
 def run(suffix):
     p = subprocess.run([folder / ("fragment"+suffix)], env=env, timeout=50,
@@ -17,15 +19,15 @@ def run(suffix):
     return rows
 trials = []
 for i in range(8):
-    versions = ("109","") if i % 2 == 0 else ("","109")
+    versions = (baseline,"") if i % 2 == 0 else ("",baseline)
     trials.append({v:run(v) for v in versions})
 failed = []
 for n in [1,6]:
-    gains = [100*(p["109"][n]/p[""][n]-1) for p in trials]
+    gains = [100*(p[baseline][n]/p[""][n]-1) for p in trials]
     center = statistics.median(gains)
-    print(f"guard {n} worker(s) vs 109 median {center:+.2f}%  pairs",
+    print(f"guard {n} worker(s) vs {baseline} median {center:+.2f}%  pairs",
           " ".join(f"{v:+.2f}" for v in gains))
     if center < -2:
         failed.append(n)
 if failed:
-    raise SystemExit(f"CPU regression over 2% vs 109 at {failed} workers")
+    raise SystemExit(f"CPU regression over 2% vs {baseline} at {failed} workers")

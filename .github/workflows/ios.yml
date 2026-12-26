@@ -69,6 +69,16 @@ jobs:
         if: steps.deps.outputs.cache-hit != 'true'
         run: |
           ./scripts/build_ios_deps.sh || { tail -n 80 work/ios_deps_build/*.log; exit 1; }
+      - name: Check graphics resources and test Metal if available
+        run: |
+          python3 tools/graphics/prepare_ios.py --check
+          xcrun --sdk macosx clang -std=c11 -Ihost -c host/gpu_validate.c -o build/gpu_validate.o
+          xcrun --sdk macosx clang -fobjc-arc -Ihost -c ios/Sources/Native/GpuPreview.m -o build/gpu_preview.o
+          xcrun --sdk macosx clang++ -fobjc-arc -std=c++17 -Ihost -Iios/Sources/Native \
+            -DGLINK_TEST_SHADER_PATH='"build/reference/graphics.metal"' \
+            tests/gpu/metal_test.mm ios/Sources/Native/GpuLink.mm build/gpu_validate.o build/gpu_preview.o \
+            -framework Foundation -framework Metal -framework QuartzCore -o build/metal-test
+          build/metal-test
       - name: Cross-compile the engine for iPhone
         run: |
           make -j"$(sysctl -n hw.ncpu)" ios-lib
@@ -92,6 +102,7 @@ jobs:
           ./scripts/build_windowsios_local.sh sidestore
           cd build
           mv Windows-iOS-*-SideStore.ipa Windows-iOS-SideStore.ipa
+          python3 ../tools/graphics/prepare_ios.py --ipa Windows-iOS-SideStore.ipa
           unzip -tq Windows-iOS-SideStore.ipa
           unzip -Z1 Windows-iOS-SideStore.ipa | grep -E 'embedded.mobileprovision|\.appex/' && exit 1
           shasum -a 256 Windows-iOS-SideStore.ipa > SHA256.txt

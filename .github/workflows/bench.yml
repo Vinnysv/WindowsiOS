@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ['tools/bench/**', 'tools/graphics/**', '.github/workflows/bench.yml']
+    paths: ['tools/bench/**', 'tools/graphics/**', 'host/gpu_link.h', '.github/workflows/bench.yml']
 permissions:
   contents: read
 concurrency:
@@ -29,6 +29,9 @@ jobs:
           if ($LASTEXITCODE) { throw 'Compiler unpack failed' }
           python tools/bench/build.py --bin "$env:RUNNER_TEMP/$name/bin"
           if ($LASTEXITCODE) { throw 'Compiler failed' }
+          python tools/graphics/build_link.py --bin "$env:RUNNER_TEMP/$name/bin"
+          if ($LASTEXITCODE) { throw 'MetalBench compilation failed' }
+          if ((Get-FileHash build/bench/MetalBench.exe).Hash -ne (Get-Content -Raw build/bench/MetalBench-SHA256.txt).Trim()) { throw 'MetalBench digest mismatch' }
           Copy-Item tools/bench/*.cmd -Destination build/bench
           & "$env:JAVA_HOME_21_X64/bin/javac.exe" --release 21 -d build/bench tools/bench/WorldLoad.java
           if ($LASTEXITCODE) { throw 'Java compilation failed' }
@@ -43,6 +46,8 @@ jobs:
             build/bench/TouchBench.exe
             build/bench/GraphicsBench.exe
             build/bench/Graphics-SHA256.txt
+            build/bench/MetalBench.exe
+            build/bench/MetalBench-SHA256.txt
             build/bench/WorldLoad.class
             build/bench/Touch-SHA256.txt
             build/bench/*.cmd

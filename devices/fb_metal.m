@@ -7,10 +7,16 @@
 
 #include <os/lock.h>
 #include <stdatomic.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 
 #include "fb_display.h"
+#if TARGET_OS_IPHONE
+#include "fb_damage.h"
+#include "gpu_preview.h"
+#include "gpu_stats.h"
+#endif
 
 static NSString *const kFbShaderSource =
     @"#include <metal_stdlib>\n"
@@ -52,6 +58,19 @@ static NSString *const kFbShaderSource =
     BOOL lastFrameWasScanout;
     CGSize lastDrawableSize;
     BOOL lastFillsDisplay;
+#if TARGET_OS_IPHONE
+    // One serial queue across timer restarts. Only this queue mutates
+    // the damage snapshot, textures and last-submission identity.
+    dispatch_queue_t renderQueue;
+    HvFbDamage damage;
+    id<MTLBuffer> upload[2];
+    _Atomic(unsigned) inFlight;
+    _Atomic(bool) failed;
+    uint64_t targetID, submittedID;
+    BOOL wasPreview;
+    __weak id<MTLTexture> lastPreview;
+    uint32_t lastSequence;
+#endif
 }
 - (instancetype)initWithDisplay:(HvFbDisplay *)display;
 - (void)setTargetLayer:(CAMetalLayer *)newLayer frameLimit:(unsigned)limit;
@@ -65,6 +84,11 @@ static NSString *const kFbShaderSource =
     if ((self = [super init])) {
         fb = display;
         lock = OS_UNFAIR_LOCK_INIT;
+#if TARGET_OS_IPHONE
+        renderQueue = dispatch_queue_create("me.ammaar.windowsios.fbmetal", DISPATCH_QUEUE_SERIAL);
+        atomic_init(&inFlight, 0);
+        atomic_init(&failed, false);
+#endif
         device = MTLCreateSystemDefaultDevice();
         if (device) {
             queue = [device newCommandQueue];
@@ -110,8 +134,12 @@ static NSString *const kFbShaderSource =
     os_unfair_lock_lock(&lock);
     layer = newLayer;
     frameLimit = limit;
+#if TARGET_OS_IPHONE
+    ++targetID;
+#else
     lastHash = 0;
     lastDrawableSize = CGSizeZero;
+#endif
     lastFrameTime = CACurrentMediaTime();
     if (layer && device) {
         dispatch_block_t cfg = ^{
@@ -123,7 +151,11 @@ static NSString *const kFbShaderSource =
         else dispatch_async(dispatch_get_main_queue(), cfg);
 
         if (!timer) {
+#if TARGET_OS_IPHONE
+            dispatch_queue_t q = renderQueue;
+#else
             dispatch_queue_t q = dispatch_queue_create("me.ammaar.windowsios.fbmetal", DISPATCH_QUEUE_SERIAL);
+#endif
             timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
             __weak HvFbMetalPresenter *weakSelf = self;
             dispatch_source_set_event_handler(timer, ^{
@@ -142,6 +174,185 @@ static NSString *const kFbShaderSource =
     os_unfair_lock_unlock(&lock);
 }
 
+#if TARGET_OS_IPHONE
+- (void)dealloc {
+    hv_fb_damage_destroy(&damage);
+}
+
+// All desktop blits and reads of the private texture are ordered on queue.
+// A staging buffer belongs to a single frame until its completion handler
+// releases that slot. If both slots are occupied, the next tick samples the
+// newest state instead of adding another frame of latency.
+- (BOOL)uploadDesktop:(id<MTLCommandBuffer>)cb slot:(unsigned)slot bytes:(uint64_t *)bytes {
+    uint32_t w = damage.width, h = damage.height;
+    if (!texture || texW != w || texH != h) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:w height:h mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageShaderRead;
+        texture = [device newTextureWithDescriptor:td];
+        if (!texture) return NO;
+        texW = w;
+        texH = h;
+    }
+    uint32_t pitch = (damage.stride + 255u) & ~255u;
+    NSUInteger length = (NSUInteger)pitch * h;
+    if (!upload[slot] || upload[slot].length != length)
+        upload[slot] = [device newBufferWithLength:length options:MTLResourceStorageModeShared];
+    if (!upload[slot] || hv_fb_damage_copy(&damage, upload[slot].contents, pitch)) return NO;
+    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+    if (!blit) return NO;
+    for (uint32_t i = 0; i < damage.count; i++) {
+        HvFbBand b = damage.bands[i];
+        [blit copyFromBuffer:upload[slot]
+                sourceOffset:(NSUInteger)b.y * pitch
+           sourceBytesPerRow:pitch
+         sourceBytesPerImage:(NSUInteger)b.height * pitch
+                  sourceSize:MTLSizeMake(w, b.height, 1)
+                   toTexture:texture destinationSlice:0 destinationLevel:0
+           destinationOrigin:MTLOriginMake(0, b.y, 0)];
+        *bytes += (uint64_t)b.height * damage.stride;
+    }
+    [blit endEncoding];
+    return YES;
+}
+
+- (void)tick {
+    @autoreleasepool {
+        unsigned busy = atomic_load_explicit(&inFlight, memory_order_acquire);
+        if (busy == 3) return;
+        unsigned slot = busy & 1u;
+        unsigned mask = 1u << slot;
+        if (atomic_exchange_explicit(&failed, false, memory_order_acquire)) {
+            hv_fb_damage_invalidate(&damage);
+            submittedID = 0;
+        }
+        os_unfair_lock_lock(&lock);
+        CAMetalLayer *curLayer = layer;
+        uint64_t target = targetID;
+        if (!curLayer || !device || !pipeline || !queue) {
+            os_unfair_lock_unlock(&lock);
+            return;
+        }
+        CGSize size = curLayer.drawableSize;
+        if (size.width < 4 || size.height < 4) {
+            [self backOffWhenIdle];
+            os_unfair_lock_unlock(&lock);
+            return;
+        }
+        BOOL fill = [curLayer.contentsGravity isEqualToString:kCAGravityResize];
+        BOOL resized = target != submittedID || !CGSizeEqualToSize(size, lastDrawableSize) || fill != lastFillsDisplay;
+        uint32_t sequence = 0;
+        id<MTLTexture> source = glink_preview_enabled() ? glink_acquire(&sequence) : nil;
+        if (source && (source.device != device || source.pixelFormat != MTLPixelFormatBGRA8Unorm)) source = nil;
+        BOOL preview = source != nil;
+        BOOL clearOnly = NO;
+        uint64_t generation = 0;
+        if (preview) {
+            // Keep a strong reference through encoding. A new session can
+            // reuse sequence numbers, so compare the texture identity too.
+            if (!resized && wasPreview && source == lastPreview && sequence == lastSequence) {
+                [self backOffWhenIdle];
+                os_unfair_lock_unlock(&lock);
+                return;
+            }
+        } else {
+            const uint8_t *px = NULL;
+            uint32_t w = 0, h = 0, stride = 0;
+            if (hv_fb_display_lock_frame(fb, &px, &w, &h, &stride, &generation) == 0) {
+                BOOL same = texture && texW == w && texH == h && generation &&
+                            lastFrameWasScanout && lastHash == generation && !damage.invalid && !damage.count;
+                int changed = same ? 0 : hv_fb_damage_scan(&damage, px, w, h, stride, !texture);
+                hv_fb_display_unlock_frame(fb);
+                if (changed < 0) clearOnly = YES;
+                else if (!changed && !resized && !wasPreview) {
+                    // A generation bump alone does not mean pixels changed.
+                    lastHash = generation;
+                    lastFrameWasScanout = generation != 0;
+                    [self backOffWhenIdle];
+                    os_unfair_lock_unlock(&lock);
+                    return;
+                }
+            } else clearOnly = YES;
+            if (clearOnly && !wasPreview && !resized) {
+                [self backOffWhenIdle];
+                os_unfair_lock_unlock(&lock);
+                return;
+            }
+        }
+        os_unfair_lock_unlock(&lock);
+
+        // Drawable acquisition can stall while UIKit detaches or rotates
+        // a layer. Hold neither framebuffer nor presenter lock while waiting.
+        id<CAMetalDrawable> drawable = [curLayer nextDrawable];
+        if (!drawable) return;
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        if (!cb) return;
+        uint64_t bytes = 0;
+        if (!preview && !clearOnly) {
+            if (damage.count && ![self uploadDesktop:cb slot:slot bytes:&bytes]) {
+                hv_fb_damage_invalidate(&damage);
+                return;
+            }
+            source = texture;
+        }
+        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+        rp.colorAttachments[0].texture = drawable.texture;
+        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+        rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+        id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+        if (!enc) return;
+        if (source) {
+            float dstAspect = (float)(size.width / size.height);
+            float srcAspect = (float)source.width / (float)source.height;
+            float scale[2] = {1, 1};
+            if (!fill) {
+                if (dstAspect > srcAspect) scale[0] = srcAspect / dstAspect;
+                else scale[1] = dstAspect / srcAspect;
+            }
+            [enc setRenderPipelineState:pipeline];
+            [enc setVertexBytes:scale length:sizeof(scale) atIndex:0];
+            [enc setFragmentTexture:source atIndex:0];
+            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+        }
+        [enc endEncoding];
+        os_unfair_lock_lock(&lock);
+        if (target != targetID || (preview && (!glink_preview_enabled() || !glink_preview_available()))) {
+            os_unfair_lock_unlock(&lock);
+            return;
+        }
+        atomic_fetch_or_explicit(&inFlight, mask, memory_order_relaxed);
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+            if (completed.status != MTLCommandBufferStatusCompleted)
+                atomic_store_explicit(&self->failed, true, memory_order_release);
+            atomic_fetch_and_explicit(&self->inFlight, ~mask, memory_order_release);
+        }];
+        [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+            glink_stats_presented(presented.presentedTime, preview);
+        }];
+        [cb presentDrawable:drawable];
+        [cb commit];
+        glink_stats_submitted(bytes, preview);
+        if (bytes) hv_fb_damage_commit(&damage);
+        if (clearOnly) hv_fb_damage_invalidate(&damage);
+        if (!preview) {
+            lastHash = generation;
+            lastFrameWasScanout = generation != 0;
+        }
+        wasPreview = preview;
+        lastPreview = preview ? source : nil;
+        lastSequence = sequence;
+        lastDrawableSize = size;
+        lastFillsDisplay = fill;
+        submittedID = target;
+        lastFrameTime = CACurrentMediaTime();
+        [self updateTimerRate:frameLimit];
+        atomic_fetch_add_explicit(&framesPresented, 1, memory_order_relaxed);
+        os_unfair_lock_unlock(&lock);
+    }
+}
+#else
 static uint64_t quick_frame_hash(const uint8_t *px, uint32_t w, uint32_t h, uint32_t stride) {
     uint64_t hash = ((uint64_t)w << 32) ^ h ^ stride;
     uint32_t step_y = h > 128 ? h / 128 : 1;
@@ -253,6 +464,7 @@ static uint64_t quick_frame_hash(const uint8_t *px, uint32_t w, uint32_t h, uint
     }
 }
 
+#endif
 @end
 
 static HvFbMetalPresenter *presenter(HvFbDisplay *fb, BOOL create) {

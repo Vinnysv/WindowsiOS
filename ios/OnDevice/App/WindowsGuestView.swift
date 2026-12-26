@@ -103,6 +103,16 @@ struct WindowsGuestView: View {
                 }
                 .frame(width: 0, height: 0)
                 .allowsHitTesting(false)
+
+                // Stay above the guest canvas even when Windows controls are hidden.
+                // Disappearing for a sheet or external display also ends the opt-in.
+                if vm.isVMRunning && !externalDisplay && displayCommandTask == nil &&
+                    !showingControllerProfiles && !showingPerformance && !showingSharedFiles &&
+                    vm.activeSafariURL == nil {
+                    MetalPreviewControl()
+                        .padding(.leading, safe.leading + 12)
+                        .padding(.top, safe.top + (showSessionStats ? 42 : 10))
+                }
             }
             .frame(width: width, height: height)
             .offset(x: -safe.leading, y: -safe.top)
@@ -432,6 +442,61 @@ struct WindowsGuestView: View {
         } else {
             bridge.tapKeyHid(0x28)
         }
+    }
+}
+
+private struct MetalPreviewControl: View {
+    private enum Mode { case unavailable, ready, active }
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var mode: Mode = .unavailable
+
+    // Only the native button may opt in. Polling observes the mailbox and
+    // its expiry without copying frames or invalidating the whole guest view.
+    private func refresh() {
+        let next: Mode = glink_preview_enabled() != 0 ? .active :
+            (glink_preview_available() != 0 ? .ready : .unavailable)
+        if next != mode { mode = next }
+    }
+
+    private func stop() {
+        glink_preview_enable(0)
+        mode = .unavailable
+    }
+
+    var body: some View {
+        ZStack {
+            if mode != .unavailable && scenePhase == .active {
+                let active = mode == .active
+                Button {
+                    glink_preview_enable(active ? 0 : 1)
+                    refresh()
+                } label: {
+                    Label(active ? "Exit Metal preview" : "Metal preview",
+                          systemImage: active ? "xmark.circle.fill" : "play.fill")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(active ? Color.black : Color.white)
+                        .padding(.horizontal, 14)
+                        .frame(minHeight: 44)
+                        .background(active ? Color.mint : Color.black.opacity(0.88), in: Capsule())
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .accessibilityHint(active ? "Return to the Windows desktop" : "Show the live Metal surface full screen")
+                .accessibilityIdentifier("session.metalPreview")
+            }
+        }
+        .task(id: scenePhase) { @MainActor in
+            guard scenePhase == .active else { return }
+            while !Task.isCancelled {
+                refresh()
+                do { try await Task.sleep(for: .milliseconds(250)) }
+                catch { return }
+            }
+        }
+        .onChange(of: scenePhase) { _, phase in
+            if phase != .active { stop() }
+        }
+        .onDisappear { stop() }
     }
 }
 
