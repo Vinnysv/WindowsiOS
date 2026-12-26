@@ -14,10 +14,10 @@
    context alone can replace the currently displayed frame. */
 typedef struct {
     uint32_t x, y, w, h;
-} Rect;
+} Hv3Rect;
 typedef struct {
     Hv3Header header;
-    Rect rect;
+    Hv3Rect rect;
     uint32_t head, id;
     uint32_t width, height, format, unused, strides[4], offsets[4];
 } SetScanout;
@@ -79,7 +79,7 @@ id<MTLTexture> hv3_frame(Hv3Frame *frame,id<MTLTexture> __autoreleasing *cursor,
     Hv3Surface *s = visible;
     id<MTLTexture> image = s ? s->texture : nil;
     if (image) {
-        Rect r = s->layout.rect;
+        Hv3Rect r = s->layout.rect;
         *frame = (Hv3Frame){generation,r.x,r.y,r.w,r.h,(int64_t)ptrX-hotX,(int64_t)ptrY-hotY};
         *cursor = pointer;
         *owner = s;
@@ -121,7 +121,7 @@ void hv3_display_close(Hv3 *g) {
     hv3_force_firmware(0);
 }
 
-static int valid_rect(Rect r, uint32_t w, uint32_t h) {
+static int valid_rect(Hv3Rect r, uint32_t w, uint32_t h) {
     return r.w && r.h && r.x < w && r.y < h && r.w <= w-r.x && r.h <= h-r.y;
 }
 
