@@ -43,6 +43,15 @@ static inline uint64_t hv_exec_key(uint64_t page_va, int64_t addend) {
 #define HV_RET_TAB_BYTES ((1u << HV_RET_BITS) * 16)
 #define HV_CPU_RET_TAB 0x201000 /* just past the TLB */
 
+/* Each vCPU owns its counters. The snapshot reader samples cumulative
+   values without stopping execution. Loop events count guard outcomes. */
+enum {
+    HV_PROF_AFFINE_FAST, HV_PROF_AFFINE_SPLIT, HV_PROF_AFFINE_MISS,
+    HV_PROF_COUNTED_FAST, HV_PROF_COUNTED_MISS,
+    HV_PROF_TRANSLATE_TICKS, HV_PROF_DISPATCH_ENTRIES, HV_PROF_PLACED_BYTES,
+    HV_PROF_COUNT
+};
+
 /* Guest CPU state. While a translated block runs, host x28 points here and the
    guest's x0..x17, x19..x27, x29 and x30 live in the same host registers.
    Guest x18, x28 and SP stay in this struct: Darwin reserves host x18, and the
@@ -103,6 +112,7 @@ typedef struct HvCpu {
     uint64_t vbar_el1;         /* 0x528 */
     uint64_t contextidr_el1;   /* 0x530 */
     uint64_t mdscr_el1;        /* 0x538 */
+    uint64_t profile[HV_PROF_COUNT]; /* 0x540: fill existing padding before the TLB */
     /* 0x580: [0] EL0 and unprivileged accesses, [1] EL1, [2] EL1 with PSTATE.PAN set,
        so toggling PAN (the kernel does it around every user copy) flushes nothing.
        [slot][EL0, EL1, EL1 with PAN, unused]: a slot's three in one 128-byte cache line. */
@@ -221,6 +231,7 @@ typedef struct HvCpu {
 #define HV_CPU_VBAR_EL1    0x528
 #define HV_CPU_CONTEXTIDR_EL1 0x530
 #define HV_CPU_MDSCR_EL1   0x538
+#define HV_CPU_PROFILE(n)  (0x540 + 8 * (n))
 #define HV_CPU_GADDEND     0x4c0
 #define HV_CPU_XJUMP_THUNK 0x4e0
 
@@ -252,6 +263,8 @@ _Static_assert(offsetof(HvCpu, ttbr1_el1) == HV_CPU_TTBR1_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, vbar_el1) == HV_CPU_VBAR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, contextidr_el1) == HV_CPU_CONTEXTIDR_EL1, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, mdscr_el1) == HV_CPU_MDSCR_EL1, "HvCpu layout");
+_Static_assert(offsetof(HvCpu, profile) == HV_CPU_PROFILE(0) &&
+               HV_CPU_PROFILE(HV_PROF_COUNT) == HV_CPU_TLB, "HvCpu profile layout");
 _Static_assert(offsetof(HvCpu, ret_tab) == HV_CPU_RET_TAB, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, gaddend) == HV_CPU_GADDEND, "HvCpu layout");
 _Static_assert(offsetof(HvCpu, xjump_thunk) == HV_CPU_XJUMP_THUNK, "HvCpu layout");

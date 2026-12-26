@@ -182,10 +182,8 @@ static uint32_t block_flags(HvCpu *cpu) {
 }
 
 
-/* Finding a block is lock-free (blocks are only ever added, with a release
-   store, until a flush, which stops every CPU); making one takes the
-   translation lock. Returns NULL if the translations must all be dropped first
-   (m->flush_pending is set: the dispatcher does that, then tries again). */
+/* Lookup is lock-free. Publish new blocks under tr_mu with a release store,
+   and recycle storage only at a barrier with every CPU parked. */
 #define hash_of hv_block_hash
 #define find hv_block_find
 /* HV_BLOCK_DUMP=file: every 64th (HV_BLOCK_DUMP_EVERY) translated block (guest and host words) for
@@ -236,12 +234,25 @@ static HvBlock *request_cache_reset(HvMachine *m, int full) {
     return NULL;
 }
 
-static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, const uint32_t *code, uint32_t avail) {
+/* One writer per CPU. Readers sample independently without a shared
+   read-modify-write on the dispatcher path. */
+static inline void profile_add(HvCpu *cpu, unsigned idx, uint64_t value) {
+    uint64_t *p = &cpu->profile[idx];
+    __atomic_store_n(p, __atomic_load_n(p, __ATOMIC_RELAXED) + value, __ATOMIC_RELAXED);
+}
+
+static HvBlock *compile_block(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags,
+                              const uint32_t *code, uint32_t avail, HvRam *ram, uint64_t pg,
+                              uint32_t gen, uint32_t h, int contended);
+
+static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags,
+                       const uint32_t *code, uint32_t avail, int *retry) {
     HvMachine *m = cpu->m;
     uint32_t j = (uint32_t)((va >> 2) ^ (va >> 18) ^ ((uint64_t)flags << 13)) & ((1u << HV_JC_BITS) - 1);
     __typeof__(cpu->pc_state->jc[0]) *jc = cpu->pc_state->jc;
     HvBlock *c = jc[j].va == va ? jc[j].b : NULL;
-    if (c && c->pa == pa && c->flags == flags && c->ram->page_gen[c->pg] == c->gen) return c;
+    if (c && c->pa == pa && c->flags == flags &&
+        __atomic_load_n(&c->ram->page_gen[c->pg], __ATOMIC_ACQUIRE) == c->gen) return c;
     uint32_t h = hash_of(va, pa, flags);
     HvRam *ram = hv_ram_lookup(m, pa);
     uint64_t pg = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
@@ -264,12 +275,58 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags, con
             if (m->cpus[i]) hv_tlb_protect_code_page(m->cpus[i], ram, pg);
         gen = __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE);
     }
+    /* Advertise a miss before emitting. A second CPU entering the same cold
+       block (often several cores after a flush) gives the first a bounded
+       head start. No mutex is held and no CPU depends on another making
+       progress. A delayed owner or an unrelated collision simply allows
+       parallel emission. Only the CPU that acquired the hint clears it. */
+    uint64_t *claim = NULL;
+    int contended = 0;
+    if (m->ncpus > 1 && !m->big_lock_on && !m->no_coalesce && !m->trace && !m->gen_checks) {
+        uint64_t key = ((uint64_t)(h + 1) << 32) | gen, seen = 0;
+        uint64_t *slot = &m->compiling[h % (sizeof m->compiling / sizeof *m->compiling)];
+        if (__atomic_compare_exchange_n(slot, &seen, key, 0, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            claim = slot;
+        } else if (seen == key) {
+            contended = 1;
+            cpu->pc_state->compile_contended++;
+            for (unsigned i = 0; i < 64; i++) {
+                if (__atomic_load_n(&cpu->exit_req, __ATOMIC_RELAXED) || cache_reset_pending(m)) {
+                    *retry = 1;
+                    return NULL;
+                }
+                if (__atomic_load_n(slot, __ATOMIC_ACQUIRE) != key) break;
+                __asm__ volatile("yield");
+            }
+        }
+        /* Even a successful claim can follow publication between the initial
+           lookup and the CAS. Never trust a hint as a translation. */
+        b = find(m, h, va, pa, flags, gen);
+        if (b) cpu->pc_state->compile_saved++;
+    }
+    if (!b && !cache_reset_pending(m) && gen == __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE))
+        b = compile_block(cpu, va, pa, flags, code, avail, ram, pg, gen, h, contended);
+    if (claim) __atomic_store_n(claim, 0, __ATOMIC_RELEASE);
+    if (gen != __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE)) {
+        *retry = 1; /* a concurrent write invalidated the source page */
+        return NULL;
+    }
+    if (b) jc[j].va = va, jc[j].b = b;
+    return b;
+}
+
+static HvBlock *compile_block(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags,
+                              const uint32_t *code, uint32_t avail, HvRam *ram, uint64_t pg,
+                              uint32_t gen, uint32_t h, int contended) {
+    HvMachine *m = cpu->m;
+    HvBlock *b;
     /* Translate without the lock, into this thread's buffer... */
     HvBlock nb = {.va = va, .pa = pa, .flags = flags, .gen = gen, .ram = ram, .pg = pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)};
     nb.bank = bank_admit(m, &nb);
-    uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
+    uint64_t t0 = mach_absolute_time();
 retry_placement:
     if (hv_translate_emit(m, &nb, code, avail) != 0) {
+        profile_add(cpu, HV_PROF_TRANSLATE_TICKS, mach_absolute_time() - t0);
         pthread_mutex_lock(&m->tr_mu);
         return request_cache_reset(m, 0);
     }
@@ -277,20 +334,31 @@ retry_placement:
         m->stats.translate_ticks += mach_absolute_time() - t0;
         m->stats.translated_insns += nb.ninsns;
     }
+    /* If the owner finished during our speculative emission, leave its
+       executable copy in place and avoid writing a second one. */
+    if (contended && (b = find(m, h, va, pa, flags, gen))) {
+        profile_add(cpu, HV_PROF_TRANSLATE_TICKS, mach_absolute_time() - t0);
+        cpu->pc_state->compile_saved++;
+        return b;
+    }
     /* ...and place it in the region (space is reserved atomically, so no lock either)... */
     size_t used0 = m->stats_interval ? hv_jit_total_used(m) : 0;
-    if (hv_translate_place(m, &nb) != 0) {
+    int failed = hv_translate_place(m, &nb);
+    profile_add(cpu, HV_PROF_TRANSLATE_TICKS, mach_absolute_time() - t0);
+    if (failed) {
         /* A failed placement has not published any code. Start emission
            over to get new slots rather than mixing the banks' lifetimes. */
         if (nb.bank) {
             __atomic_store_n(&m->bank_closed, 1, __ATOMIC_RELAXED);
             nb.bank = 0;
-            if (m->stats_interval) t0 = mach_absolute_time();
+            t0 = mach_absolute_time();
             goto retry_placement;
         }
         pthread_mutex_lock(&m->tr_mu);
         return request_cache_reset(m, 1);
     }
+    cpu->pc_state->compile_placed++;
+    profile_add(cpu, HV_PROF_PLACED_BYTES, (uint64_t)nb.placed_words * sizeof(uint32_t));
     if (m->gen_checks && nb.jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST))
         fprintf(stderr, "hengevm: cpu %u translated across a flush: gen %u to %u, placed at rx+%llx, used %llx, active %d\n", cpu->index, nb.jit_gen, m->jit_gen, (unsigned long long)(nb.code - m->jit.base) * 4, (unsigned long long)m->jit.used * 4, cpu->pc_state->active);
     block_dump(&nb, code);
@@ -306,10 +374,9 @@ retry_placement:
     b = find(m, h, va, pa, flags, gen); /* another CPU may have just made it: ours is dropped (its space stays used until a flush) */
     if (b) {
         pthread_mutex_unlock(&m->tr_mu);
-        jc[j].va = va, jc[j].b = b;
         return b;
     }
-    if (cache_reset_pending(m)) {
+    if (cache_reset_pending(m) || gen != __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE)) {
         pthread_mutex_unlock(&m->tr_mu);
         return NULL;
     }
@@ -483,10 +550,36 @@ static uint32_t helper(HvCpu *cpu, const HvHelperInfo *info_in) {
     HvHelperInfo info_copy = *info_in;
     info_copy.op &= 0xff; /* the rest: hv_helper_thunk's refill flags */
     const HvHelperInfo *info = &info_copy;
-    if (info->op < 12 && cpu->m->stats_interval) cpu->m->stats.helper[info->op]++;
+    if (cpu->m->stats_interval && info->op < sizeof cpu->m->stats.helper / sizeof cpu->m->stats.helper[0])
+        cpu->m->stats.helper[info->op]++;
     if (cpu->m->stats_interval && (info->op == HV_OP_MRS || info->op == HV_OP_MSR || info->op == HV_OP_SYS))
         reg_hist[(info->insn >> 5) & 0xffff] += info->op == HV_OP_MRS ? 1 : 1ull << 32;
     switch (info->op) {
+    case HV_OP_MEM_BURST: {
+        /* The block's pool stays live until this CPU has left guest code.
+           Read the copied words here, never refetch from mutable guest RAM.
+           hv_mem_emulate commits successful accesses and writebacks one
+           at a time, including MMIO. Leave at the first faulting PC. */
+        uint32_t count = info->insn;
+        if (!count || count > HV_MEM_BURST_MAX) {
+            hv_raise_undef(cpu, info->pc);
+            return 1;
+        }
+        const unsigned char *payload = (const unsigned char *)(info_in + 1);
+        for (uint32_t i = 0; i < count; i++) {
+            uint32_t word;
+            memcpy(&word, payload + i * sizeof word, sizeof word);
+            cpu->m->stat_slow_mem++;
+            if (cpu->m->stats_interval) {
+                HvMemOp op;
+                cpu->m->stats.helper[HV_OP_MEM]++;
+                if (hv_mem_decode(word, &op) == 0 && op.kind < 12) cpu->m->stats.slow_kind[op.kind]++;
+            }
+            uint32_t r = hv_mem_emulate(cpu, word, info->pc + 4ull * i);
+            if (r) return r;
+        }
+        return 0;
+    }
     case HV_OP_MEM:
         cpu->m->stat_slow_mem++;
         if (cpu->m->stats_interval) { /* --stats: which kinds of access take the slow path */
@@ -1115,7 +1208,12 @@ static int run_loop(HvCpu *cpu, int one) {
         }
         last_fault = ~0ull;
         uint64_t flushes = m->stats.block_flushes;
-        HvBlock *b = lookup(cpu, cpu->pc, pa, block_flags(cpu), code, avail);
+        int retry = 0;
+        HvBlock *b = lookup(cpu, cpu->pc, pa, block_flags(cpu), code, avail, &retry);
+        if (retry) {
+            pending_chain = NULL;
+            continue;
+        }
         /* A full flush while translating freed the slot the last exit came through,
            and new blocks may have it now: chaining it would rewrite one of theirs. */
         if (m->stats.block_flushes != flushes) pending_chain = NULL;
@@ -1213,6 +1311,7 @@ static int run_loop(HvCpu *cpu, int one) {
         cpu->exit_reason = HV_EXIT_BRANCH;
         cpu->last_stub = 0;
         cpu->icount++;
+        profile_add(cpu, HV_PROF_DISPATCH_ENTRIES, 1);
         m->stats.blocks++;
         if (m->stats_interval && cpu->index == 0 && (m->stats.blocks & 0xffff) == 0) print_stats(cpu, 0);
         if (m->gen_checks && ((uint64_t)(b->code - m->jit.base) >= m->jit.used || b->jit_gen != __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)))

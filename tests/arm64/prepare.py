@@ -57,11 +57,13 @@ PROGRAM win_terrain
 END win_terrain
 #include "../../tests/arm64/windows-terrain.inc"
 #include "../../tests/arm64/workloads.inc"
+#include "../../tests/arm64/single_workloads.inc"
 """+text+"\n.text\n"+bench[i:])
 test=Path("tests/test_bench.c").read_text()
 test=test.replace('DECLARE_PROGRAM(bench_calls);','DECLARE_PROGRAM(terrain);\nDECLARE_PROGRAM(win_terrain);\nDECLARE_PROGRAM(bench_calls);')
 test=test.replace('TEST_PROGRAM(bench_loop),','TEST_PROGRAM(bench_loop), TEST_PROGRAM(terrain), TEST_PROGRAM(win_terrain),')
-for name in ('bench_filter','bench_leaf','bench_pixels','bench_atomic','bench_vecptr'):
+for name in ('bench_filter','bench_leaf','bench_pixels','bench_atomic','bench_vecptr',
+             'bench_counted','bench_indexed','bench_intreg','bench_frame','bench_diamond','bench_indirect'):
     test=test.replace('DECLARE_PROGRAM(bench_calls);',f'DECLARE_PROGRAM({name});\nDECLARE_PROGRAM(bench_calls);')
     test=test.replace('TEST_PROGRAM(bench_copy),', f'TEST_PROGRAM(bench_copy), TEST_PROGRAM({name}),')
 test=test.replace('m.chain = 1;', '''m.chain = 1;

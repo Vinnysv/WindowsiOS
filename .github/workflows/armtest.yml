@@ -15,11 +15,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - name: Check out the build 107 engine for comparison
+      - name: Check out the build 108 engine for comparison
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-          ref: 78ce318693dfacbbb29cf592a697e9657977a3bd
+          ref: df3d46e1e0b5f952ca1e6fedb0ea04248288789b
           path: build/frozen
       - name: Run native comparisons and engine regressions
         env:

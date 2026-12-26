@@ -45,6 +45,7 @@ typedef struct HvBlock {
     uint32_t *code;
     struct HvBlock *next;
     uint32_t maker;      /* the CPU that translated it (index + 1; 0: not a CPU, as in tests) */
+    uint32_t placed_words; /* hot code, cold code and literals, excluding chunk slack */
 } HvBlock;
 
 #define HV_BLOCK_EL1   1u        /* translated for EL1 (selects tlb[1]) */
@@ -103,7 +104,7 @@ typedef struct HvStats {
     uint64_t nrecent;
     uint64_t translate_ticks, translated_insns, translated_words; /* time spent translating, guest and host code size */
     uint64_t retrans_va, retrans_vapa; /* translations of a VA (and VA+PA) translated before: diagnostics */
-    uint64_t helper[12];      /* by HV_OP_* */
+    uint64_t helper[13];      /* by HV_OP_* */
     uint64_t tlb_flushes, fetch_walks, exceptions, interrupts;
     uint64_t wfi, wfi_ticks;  /* WFI exits, host ticks spent asleep */
 } HvStats;
@@ -191,6 +192,8 @@ typedef struct HvPerCpu {
     uint64_t large_2m_bloom[64];
     uint64_t large_big_bloom[8];
     uint64_t last_refill_key;
+    /* Written by the owning dispatcher, read by tests after the threads join. */
+    uint64_t compile_contended, compile_saved, compile_placed;
 } HvPerCpu;
 
 #define HV_REQ_TLB_ALL 1u   /* drop the whole TLB and branch cache */
@@ -214,6 +217,10 @@ typedef struct HvMachine {
     uint32_t bank_first_slot, bank_next_slot;
     uint32_t bank_age, bank_closed;
     uint64_t bank_rotations, bank_retained;
+    /* A hint on translation misses only. A collision never identifies a
+       block. The hash lookup still checks the complete key and generation. */
+    uint64_t compiling[1024];
+    int no_coalesce; /* comparison harness, set before launching any CPUs */
     HvBlock *hash[HV_BLOCK_HASH];
     HvBlock *blocks;
     int nblocks;

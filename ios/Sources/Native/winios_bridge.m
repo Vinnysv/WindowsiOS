@@ -653,11 +653,13 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     uint64_t usbDelivered = 0;
     uint64_t jitUsedBytes = 0, jitCapBytes = 0, jitFullFlushes = 0, wfiTicks = 0;
     uint64_t bankRotations = 0, bankRetained = 0;
+    uint64_t profile[HV_PROF_COUNT] = {0};
     double wfiIdlePct = _lastWfiIdlePct;
     if (running) {
         hv_winvm_usb_stats(&kbdReady, &tabReady, &usbDelivered);
         hv_winvm_engine_stats(&jitUsedBytes, &jitCapBytes, &jitFullFlushes, &wfiTicks,
                               &bankRotations, &bankRetained);
+        hv_winvm_profile(profile);
         uint64_t nowMach = mach_absolute_time();
         if (_lastMachTicks > 0 && nowMach > _lastMachTicks && wfiTicks >= _lastWfiTicks && _configuredCPUs > 0) {
             double pct = 100.0 * (double)(wfiTicks - _lastWfiTicks) /
@@ -696,6 +698,14 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"jit_full_flushes: %llu\n"
         @"jit_bank_rotations: %llu\n"
         @"jit_bank_retained: %llu\n"
+        @"affine_fast: %llu\n"
+        @"affine_split: %llu\n"
+        @"affine_miss: %llu\n"
+        @"counted_fast: %llu\n"
+        @"counted_miss: %llu\n"
+        @"translate_ticks: %llu\n"
+        @"dispatch_entries: %llu\n"
+        @"placed_bytes: %llu\n"
         @"wfi_idle_pct: %.1f\n"
         @"thermal_state: %ld\n"
         @"low_power_mode: %d\n"
@@ -724,6 +734,14 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         jitFullFlushes,
         bankRotations,
         bankRetained,
+        profile[HV_PROF_AFFINE_FAST],
+        profile[HV_PROF_AFFINE_SPLIT],
+        profile[HV_PROF_AFFINE_MISS],
+        profile[HV_PROF_COUNTED_FAST],
+        profile[HV_PROF_COUNTED_MISS],
+        profile[HV_PROF_TRANSLATE_TICKS],
+        profile[HV_PROF_DISPATCH_ENTRIES],
+        profile[HV_PROF_PLACED_BYTES],
         wfiIdlePct,
         (long)thermalState,
         lowPowerMode,

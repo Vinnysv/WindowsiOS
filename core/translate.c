@@ -40,10 +40,14 @@ enum { OOL_EXIT, OOL_SLOW, OOL_SYS, OOL_MRS, OOL_GROUP, OOL_POLL };
 enum { OPT_REGISTER=1, OPT_LOOP=2, OPT_BURST=4, OPT_EXACT=8, OPT_STREAM=16,
        OPT_DUAL=32, OPT_REFILL=64, OPT_AFFINE=128, OPT_PAGE=256,
        OPT_REGION=512, OPT_LEAF=1024, OPT_EXCLUSIVE=2048,
-       OPT_SHADOW=4096, OPT_BRANCH_REGION=8192 };
+       OPT_SHADOW=4096, OPT_BRANCH_REGION=8192,
+       OPT_SPLIT=1u<<14, OPT_COUNTED=1u<<15, OPT_INDEXED=1u<<16,
+       OPT_INTEGER=1u<<17, OPT_STACK=1u<<18, OPT_FLOW=1u<<19,
+       OPT_DIRECT=1u<<20, OPT_COMPACT=1u<<21 };
 #define DEFAULT_PASSES (OPT_REGISTER|OPT_LOOP|OPT_BURST|OPT_STREAM|OPT_DUAL|OPT_REFILL| \
                         OPT_AFFINE|OPT_PAGE|OPT_REGION|OPT_LEAF|OPT_EXCLUSIVE| \
-                        OPT_SHADOW|OPT_BRANCH_REGION)
+                        OPT_SHADOW|OPT_BRANCH_REGION|OPT_SPLIT|OPT_COUNTED|OPT_INDEXED| \
+                        OPT_INTEGER|OPT_STACK|OPT_FLOW|OPT_DIRECT|OPT_COMPACT)
 static unsigned translation_passes(void) {
     static __thread int initialized;
     static __thread unsigned mask;
@@ -88,6 +92,8 @@ typedef struct {
     uint8_t store, base, slot, live;
     uint16_t first, last, end;
     uint32_t copy_at;
+    uint32_t compact_count; /* nonzero only for eligible contiguous runs of memory instructions */
+    uint32_t snapshot[HV_MEM_BURST_MAX];
 } Group;
 
 typedef struct {
@@ -2137,7 +2143,9 @@ static void plan_groups(Emit *e, const uint32_t *code, uint32_t max, uint64_t va
     }
 }
 
-/* After the block: each live group's plain copy. Returns -1 if they do not fit. */
+/* After the block, emit each group's fallback. The compact form keeps an
+   immutable instruction snapshot immediately after the ordinary helper
+   descriptor. No additional thunk or relocation is needed. */
 static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_t ntrans) {
     e->nogroup = 1;
     for (uint32_t k = 0; k < e->ngrp; k++) {
@@ -2145,12 +2153,24 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
         if (!g->live || g->first >= ntrans) continue;
         uint32_t end = g->end < ntrans ? g->end : ntrans - 1;
         g->copy_at = e->n;
-        for (uint32_t i = g->first; i <= end; i++) {
-            if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL) return -1;
-            e->cur_pc = va + 4ull * i;
-            e->cur_i = i;
-            e->u_prev = e->u_live = 0;
-            if (translate_one(e, code[i], va + 4ull * i)) return -1; /* cannot happen: groups hold no block ends */
+        if (g->compact_count) {
+            uint32_t count = g->compact_count;
+            uint32_t words = (count + 1) / 2; /* 64-bit pool slots */
+            if (count > HV_MEM_BURST_MAX || end + 1 != g->first + count ||
+                e->n + 6 > MAX_WORDS || e->nfix + 1 + 2 * e->nool > MAX_LITS ||
+                e->npool + 2 + words + 2 * e->nool > MAX_LITS) return -1;
+            put_helper(e, va + 4ull * g->first, count, HV_OP_MEM_BURST);
+            e->pool[e->npool + words - 1] = 0; /* clear padding for an odd count */
+            memcpy(&e->pool[e->npool], g->snapshot, count * sizeof(uint32_t));
+            e->npool += words;
+        } else {
+            for (uint32_t i = g->first; i <= end; i++) {
+                if (e->n + WORDS_PER_INSN_MAX * 2 > MAX_WORDS || e->npool + 8 > MAX_LITS || e->nool + 4 > MAX_OOL) return -1;
+                e->cur_pc = va + 4ull * i;
+                e->cur_i = i;
+                e->u_prev = e->u_live = 0;
+                if (translate_one(e, code[i], va + 4ull * i)) return -1; /* cannot happen: groups hold no block ends */
+            }
         }
         if(e->resident) commit_registers(e);
         put(e, B_OP);
@@ -2164,7 +2184,7 @@ static int emit_group_copies(Emit *e, const uint32_t *code, uint64_t va, uint32_
    passed the mapping checks. The existing per-instruction translation is
    kept as the miss path, including MMIO, code invalidation and exceptions.
    x15 remains the translated host base throughout the region. */
-enum { BURST_LIMIT=16 };
+enum { BURST_LIMIT=HV_MEM_BURST_MAX };
 static void burst_address(Emit *e, int rn, int offset) {
     if (rn==31 && !offset) put(e, ADD_SP_TO(6));
     else put_add_imm(e,6,rn,offset);
@@ -2186,14 +2206,16 @@ static unsigned translate_burst(Emit *e,const uint32_t *code,uint32_t left) {
         e->n+128>=MAX_WORDS || e->nool+4>=MAX_OOL ||
         hv_classify(code[0])!=HV_INSN_MEMORY || hv_classify(code[1])!=HV_INSN_MEMORY) return 0;
     HvMemOp ops[BURST_LIMIT];
+    uint32_t words[BURST_LIMIT];
     int low=0,high=0,delta=0;
     unsigned count=0;
     for (unsigned j=0; j<left && j<BURST_LIMIT; ++j) {
         uint64_t pc=e->cur_pc+4ull*j;
         if (j && (pc==e->m->stop_pc || pc==e->m->stop_pc2)) break;
-        if (hv_classify(code[j])!=HV_INSN_MEMORY) break;
+        words[j]=code[j];
+        if (hv_classify(words[j])!=HV_INSN_MEMORY) break;
         HvMemOp *op=&ops[j];
-        if (hv_mem_decode(code[j],op) || !group_op(op) ||
+        if (hv_mem_decode(words[j],op) || !group_op(op) ||
             (op->vec && (e->flags & HV_BLOCK_FPOFF)) ||
             (j && (ops[0].rn!=op->rn || ops[0].store!=op->store))) break;
         int aliases=!op->vec && op->rn!=31 &&
@@ -2214,6 +2236,12 @@ static unsigned translate_burst(Emit *e,const uint32_t *code,uint32_t left) {
     unsigned id=e->ngrp++;
     e->grp[id]=(Group){.first=e->cur_i,.last=e->cur_i+count-1,
                       .end=e->cur_i+count-1,.live=1};
+    /* Wide gathers frequently encounter discontiguous mappings. Retain
+       their compiled copies, and compact only dense same-base runs. */
+    if ((e->passes & OPT_COMPACT) && count>=4 && high-low<=512) {
+        e->grp[id].compact_count=count;
+        memcpy(e->grp[id].snapshot,words,count*sizeof(uint32_t));
+    }
     int base=ops[0].rn;
     int table=!(e->flags & HV_BLOCK_EL1)?0:(e->flags & HV_BLOCK_PAN)?2:1;
     burst_address(e,base,low);
@@ -2237,7 +2265,7 @@ static unsigned translate_burst(Emit *e,const uint32_t *code,uint32_t left) {
     put(e,base==31 ? ADD_EXT(15,31,15,3,0) : ADD_LSL(15,base,15,0));
     for(unsigned j=0;j<count;j++){
         HvMemOp *op=&ops[j];
-        uint32_t word=(code[j] & ~(31u<<5)) | (15u<<5);
+        uint32_t word=(words[j] & ~(31u<<5)) | (15u<<5);
         int a=!op->vec && is_stolen(op->rt);
         int b=!op->vec && op->kind==HV_MEM_PAIR && is_stolen(op->rt2);
         if(a) word=(word&~31u)|6u;
@@ -2390,7 +2418,27 @@ static void stream_loop(Emit *e, const uint32_t *code, unsigned max) {
     for(unsigned k=0;k<guards;k++)link_here(e,miss[k],0);
 }
 
+/* Track entry into the selected user-mode version once per guarded region.
+   No calls, changes to guest flags or sharing between executing vCPUs. */
+static void profile_event(Emit *e, unsigned counter, int scratch) {
+    static __thread int enabled = -1;
+    if (enabled < 0) {
+        const char *s = getenv("HV_PROFILE_LOOPS");
+        enabled = !s || atoi(s) != 0;
+    }
+    if (!enabled || (e->flags & HV_BLOCK_EL1)) return;
+    put(e, LDR_X(scratch,28,HV_CPU_PROFILE(counter)));
+    put_add_imm(e,scratch,scratch,1);
+    put(e, STR_X(scratch,28,HV_CPU_PROFILE(counter)));
+}
+
 #include "affine_loop.inc"
+#include "counted_loop.inc"
+#include "indexed_loop.inc"
+#include "integer_loop.inc"
+#include "stack_region.inc"
+#include "flow_region.inc"
+#include "direct_target.inc"
 #include "page_loop.inc"
 #include "shadow_loop.inc"
 #include "branch_region.inc"
@@ -2404,9 +2452,19 @@ static unsigned loop_prefix(Emit *e, const uint32_t *code, unsigned max) {
     if (!max || e->nogroup != 2 || e->no_ijc || e->m->trace || e->slow_mem ||
         e->flat || check_exits_always() || e->m->jit.capacity < 4096) return 0;
     if ((e->passes & OPT_AFFINE) && affine_loop(e, code, max)) return 0;
+    if ((e->passes & OPT_COUNTED) && counted_loop(e, code, max)) return 0;
+    if ((e->passes & OPT_INDEXED) && indexed_loop(e, code, max)) return 0;
     if ((e->passes & OPT_PAGE) && page_loop(e, code, max)) return 0;
     if ((e->passes & OPT_SHADOW) && shadow_loop(e, code, max)) return 0;
     stream_loop(e,code,max);
+    if (!e->n && (e->passes & OPT_INTEGER)) {
+        unsigned run = integer_loop(e,code,max);
+        if (run) return run;
+    }
+    if (!e->n && (e->passes & OPT_FLOW)) {
+        unsigned run = flow_region(e,code,max);
+        if (run) return run;
+    }
     if (!e->n && (e->passes & OPT_BRANCH_REGION)) return branch_region(e,code,max);
     return 0;
 }
@@ -2417,6 +2475,8 @@ static unsigned translate_region(Emit *e, const uint32_t *code, unsigned left) {
     if (left < 2 || hv_classify(code[0]) != HV_INSN_MEMORY) return 0;
     unsigned n;
     if ((e->passes & OPT_EXCLUSIVE) && (n = exclusive_region(e, code, left))) return n;
+    if ((e->passes & OPT_STACK) && ((code[0] >> 5) & 31) == 31 &&
+        (n = stack_region(e, code, left))) return n;
     if ((e->passes & OPT_REGION) && (n = reg_region(e, code, left))) return n;
     return translate_burst(e, code, left);
 }
@@ -2466,7 +2526,10 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
         e->u_prev = e->u_live, e->u_live = 0;
         uint32_t n0 = e->n;
         if (nogroup==2) {
-            unsigned run=translate_region(e,code+i,max-i);
+            unsigned run=0;
+            if ((e->passes & OPT_DIRECT) && (code[i] & 0x1f000000u) == 0x10000000u)
+                run=direct_target(e, code+i, max-i, &ended);
+            if (!run) run=translate_region(e,code+i,max-i);
             if(run) {
                 if(m->stats_interval) {
                     for(unsigned j=0;j<run;j++)
@@ -2614,6 +2677,7 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     }
     hv_jit_finish(&m->jit, dst, e->nhot);
     b->code = dst;
+    b->placed_words = e->nhot + e->ncold;
     for (uint32_t k = 0; k < e->nsite; k++) {
         m->slot_site[e->site[k].slot] = (e->site[k].cold ? cold : dst) + e->site[k].at;
         m->slot_stub[e->site[k].slot] = (e->site[k].stub_cold ? cold : dst) + e->site[k].stub;

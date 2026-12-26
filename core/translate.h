@@ -24,8 +24,10 @@ enum {
     HV_OP_CLREX,
     HV_OP_WFI,
     HV_OP_WFE,         /* waits for the exclusive monitor's word to change (or a request); the block carries on */
+    HV_OP_MEM_BURST,   /* insn is the number of ordinary memory instructions following HvHelperInfo */
 };
 
+#define HV_MEM_BURST_MAX 16
 #define HV_MAX_BLOCK_INSNS 128
 
 /* Translates guest code starting at b->va (b->pa, b->flags filled in) into the

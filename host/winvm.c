@@ -448,3 +448,12 @@ void hv_winvm_engine_stats(uint64_t *jit_used_bytes, uint64_t *jit_cap_bytes,
     if (bank_rotations) *bank_rotations = __atomic_load_n(&m.bank_rotations, __ATOMIC_RELAXED);
     if (bank_retained) *bank_retained = __atomic_load_n(&m.bank_retained, __ATOMIC_RELAXED);
 }
+
+void hv_winvm_profile(uint64_t totals[HV_PROF_COUNT]) {
+    /* Sample each slot independently. No lock or cache-line sharing
+       between the vCPUs is needed for these approximate session totals. */
+    for (int k = 0; k < HV_PROF_COUNT; ++k) totals[k] = 0;
+    for (int i = 0; i < ncpus; ++i)
+        for (int k = 0; k < HV_PROF_COUNT; ++k)
+            totals[k] += __atomic_load_n(&cpus[i].profile[k], __ATOMIC_RELAXED);
+}
