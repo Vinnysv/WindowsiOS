@@ -48,10 +48,22 @@ jobs:
           key: ios-deps-v1-${{ steps.sdk.outputs.version }}-${{ hashFiles('scripts/build_ios_deps.sh', 'scripts/build_windowsios_local.sh') }}
       - name: Install build tools
         run: |
-          brew install xcodegen
+          # Avoid lengthy Homebrew source builds on Intel hosts.
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 3 https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip -o xcodegen.zip
+          echo '85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b  xcodegen.zip' | shasum -a 256 -c
+          ditto -x -k xcodegen.zip .
+          chmod +x xcodegen/bin/xcodegen
+          echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+          ./xcodegen/bin/xcodegen --version
           if [[ "$(uname -m)" == arm64 ]]; then brew install libslirp; fi
           if [[ "${{ steps.deps.outputs.cache-hit }}" != true ]]; then
-            brew install meson ninja pkgconf
+            ninja --version
+            pkg-config --version
+            python3 -m venv buildenv
+            echo 'meson==1.9.1 --hash=sha256:f824ab770c041a202f532f69e114c971918ed2daff7ea56583d80642564598d0' > tools.txt
+            buildenv/bin/python3 -m pip install --require-hashes --only-binary=:all: -r tools.txt
+            echo "$RUNNER_TEMP/buildenv/bin" >> "$GITHUB_PATH"
           fi
       - name: Build iOS libraries
         if: steps.deps.outputs.cache-hit != 'true'
