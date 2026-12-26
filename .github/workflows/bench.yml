@@ -32,6 +32,8 @@ jobs:
           python tools/graphics/build_link.py --bin "$env:RUNNER_TEMP/$name/bin"
           if ($LASTEXITCODE) { throw 'MetalBench compilation failed' }
           if ((Get-FileHash build/bench/MetalBench.exe).Hash -ne (Get-Content -Raw build/bench/MetalBench-SHA256.txt).Trim()) { throw 'MetalBench digest mismatch' }
+          python tools/graphics/build_system.py --bin "$env:RUNNER_TEMP/$name/bin"
+          if ($LASTEXITCODE) { throw 'System adapter tools compilation failed' }
           Copy-Item tools/bench/*.cmd -Destination build/bench
           & "$env:JAVA_HOME_21_X64/bin/javac.exe" --release 21 -d build/bench tools/bench/WorldLoad.java
           if ($LASTEXITCODE) { throw 'Java compilation failed' }
@@ -48,6 +50,9 @@ jobs:
             build/bench/Graphics-SHA256.txt
             build/bench/MetalBench.exe
             build/bench/MetalBench-SHA256.txt
+            build/bench/AdapterProbe-*
+            build/bench/Setup3D.exe
+            build/bench/Setup3D-SHA256.txt
             build/bench/WorldLoad.class
             build/bench/Touch-SHA256.txt
             build/bench/*.cmd

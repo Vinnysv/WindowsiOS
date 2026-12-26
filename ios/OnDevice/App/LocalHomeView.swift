@@ -7,6 +7,7 @@ struct LocalHomeView: View {
     @ObservedObject private var pairing = LocalDevicePairing.shared
     @AppStorage(LocalPerformanceProfile.key) private var performanceProfile = LocalPerformanceProfile.balanced.rawValue
     @AppStorage("windows.vm.largeTranslationCache") private var largerTranslationCache = false
+    @AppStorage("windows.experimental3D") private var experimental3D = false
     @AppStorage("windows.session.showsStats") private var showSessionStats = false
     @State private var showingControllerProfiles = false
     @State private var showingPerformance = false
@@ -169,12 +170,26 @@ struct LocalHomeView: View {
                 Toggle(isOn: Binding(get: { vm.localVirtualDisplay }, set: vm.setLocalVirtualDisplay)) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("VirtIO Display")
-                        Text("Requires the Windows Arm64 display driver.")
+                        Text("Requires a Windows Arm64 driver. Turn off before boot to use the firmware display.")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
                 }
-                .disabled(vm.isVMRunning || vm.isUnpacking)
+                .disabled(!vm.canManageLocalMachines)
+                if vm.localVirtualDisplay {
+                    Toggle(isOn: $experimental3D) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Experimental 3D Graphics")
+                            Text(experimental3D
+                                 ? "Requires the Windows Arm64 3D driver. This setting applies to all machines with VirtIO Display."
+                                 : "Use the Metal renderer for supported apps. Leave off for the display-only driver.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .disabled(!vm.canManageLocalMachines)
+                    .accessibilityIdentifier("local.experimental3D")
+                }
                 Toggle(isOn: $largerTranslationCache) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Larger Translation Cache")

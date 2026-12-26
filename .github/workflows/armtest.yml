@@ -16,7 +16,9 @@ jobs:
         with:
           persist-credentials: false
       - name: Validate graphics protocol and display changes
-        run: bash tests/gpu/run.sh
+        run: |
+          bash tests/gpu/run.sh
+          bash tests/wddm/run.sh
       - name: Check out the build 108 engine for comparison
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:

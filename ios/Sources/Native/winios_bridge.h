@@ -19,6 +19,8 @@ typedef void (^WinIOSStateCallback)(void);
 @property (nonatomic, readonly) NSString *jitStatusText;
 @property (nonatomic, readonly) NSUInteger translationCacheMiB;
 @property (nonatomic, readonly) NSString *vmStatusText;
+/* Renderer status. Guest driver activation is measured separately. */
+@property (nonatomic, readonly) NSInteger wddmStatus;
 @property (nonatomic, readonly) uint32_t framebufferWidth;
 @property (nonatomic, readonly) uint32_t framebufferHeight;
 @property (nonatomic, readonly) uint64_t presentedFrames;

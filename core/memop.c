@@ -6,6 +6,9 @@
 #include "exception.h"
 #include "machine.h"
 #include "mmu.h"
+#ifdef HV_WDDM
+#include "gpu_memory.h"
+#endif
 
 /* Decoding follows the "Loads and Stores" encoding index of the Arm ARM. */
 
@@ -342,7 +345,14 @@ int hv_vmem_xfer(HvCpu *cpu, uint64_t va, void *buf, uint32_t len, int write, in
                     : inpage + len > (1ull << HV_TLB_PAGE_BITS) - HV_TLB_ADJ ? 2 : had_entry == 0 ? 3 : had_entry == 2 ? 5 : 4;
             cpu->m->stats.slow_why[why]++;
         }
-        if (hv_phys_ptr(cpu->m, pa, chunk)) {
+        int memory = hv_phys_ptr(cpu->m, pa, chunk) != NULL;
+#ifdef HV_WDDM
+        /* The GPU BAR is shared memory. Do not split an aligned exclusive
+           pair or a vector into unrelated MMIO transactions. The physical
+           transfer checks the mapping again while pinned. */
+        if (!memory) memory = hv_gpu_contains(cpu->m, pa);
+#endif
+        if (memory) {
             rc = write ? hv_phys_write(cpu->m, pa, b, chunk) : hv_phys_read(cpu->m, pa, b, chunk);
         } else {
             for (uint32_t off = 0; off < chunk && !rc; off += 8) { /* MMIO: at most 8 bytes at a time */
@@ -403,15 +413,32 @@ static int alignment_fault(HvCpu *cpu, uint64_t va, int write, uint64_t pc) {
     return 1;
 }
 
-/* For atomics: a host pointer when va is RAM the guest may write, else NULL with
-   *mmio_pa set. Returns -1 after an abort. */
-static int rmw_target(HvCpu *cpu, uint64_t va, uint32_t bytes, int el, uint64_t pc, void **host, uint64_t *mmio_pa) {
+/* An aligned RMW never crosses a 4 KiB guest page. Keep a renderer page
+   pinned from address resolution through the last host atomic operation.
+   No device lock, helper or renderer callback is entered with a pin held. */
+typedef struct {
+    void *host;
+    uint64_t pa;
+#ifdef HV_WDDM
+    HvGpuPin pin;
+#endif
+} RmwTarget;
+
+static inline void release_target(RmwTarget *t) {
+#ifdef HV_WDDM
+    if (t->pin.owner) hv_gpu_unpin(&t->pin);
+#else
+    (void)t;
+#endif
+}
+
+static int rmw_target(HvCpu *cpu, uint64_t va, uint32_t bytes, int el, uint64_t pc, RmwTarget *target) {
+    *target = (RmwTarget){0};
     if (!cpu->m->watch_va && !cpu->m->watch_pa && ((va & ((1u << HV_TLB_PAGE_BITS) - 1)) + bytes <= (1u << HV_TLB_PAGE_BITS))) {
         HvTlbEntry *t = hv_tlb_ent(cpu, (va >> HV_TLB_PAGE_BITS) & (HV_TLB_SIZE - 1), hv_tlb_table(cpu, el));
         uint64_t tag = __atomic_load_n(&t->write_tag, __ATOMIC_RELAXED);
         if (tag != HV_TLB_INVALID && tag + HV_TLB_ADJ == (va & ~((1ull << HV_TLB_PAGE_BITS) - 1))) {
-            *host = (void *)(uintptr_t)(va + (uint64_t)t->addend);
-            *mmio_pa = 0;
+            target->host = (void *)(uintptr_t)(va + (uint64_t)t->addend);
             return 0;
         }
     }
@@ -422,18 +449,25 @@ static int rmw_target(HvCpu *cpu, uint64_t va, uint32_t bytes, int el, uint64_t 
         return -1;
     }
     HvRam *ram = hv_ram_lookup(cpu->m, pa);
-    if (ram && ram->readonly) { /* ROM: nothing to write; treat like a device */
-        *host = NULL;
-        *mmio_pa = pa;
+    target->pa = pa;
+    if (ram && ram->readonly) return 0; /* ROM: writes ignored */
+#ifdef HV_WDDM
+    if (!ram && hv_gpu_contains(cpu->m, pa)) {
+        target->host = hv_gpu_pin(cpu->m, pa, bytes, &target->pin);
+        if (!target->host || ((uintptr_t)target->host & (bytes - 1))) {
+            release_target(target);
+            hv_raise_abort(cpu, 0, va, HV_FSC_EXTERNAL, 1, 0, pc);
+            return -1;
+        }
         return 0;
     }
-    *host = hv_phys_ptr(cpu->m, pa, bytes);
-    if (*host) {
+#endif
+    target->host = hv_phys_ptr(cpu->m, pa, bytes);
+    if (target->host) {
         /* Same rule as other writes: drop translations made from this page. */
         uint64_t pg = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
         if (ram->code_pages[pg]) hv_invalidate_code(cpu->m, pa);
     }
-    *mmio_pa = pa;
     return 0;
 }
 
@@ -478,9 +512,10 @@ static int do_atomic(HvCpu *cpu, const HvMemOp *op, uint64_t va, int el, uint64_
     int size = op->size;
     uint32_t bytes = 1u << size;
     if (va & (bytes - 1)) return alignment_fault(cpu, va, 1, pc);
-    void *host;
-    uint64_t pa;
-    if (rmw_target(cpu, va, bytes, el, pc, &host, &pa)) return 1;
+    RmwTarget target;
+    if (rmw_target(cpu, va, bytes, el, pc, &target)) return 1;
+    void *host = target.host;
+    uint64_t pa = target.pa;
     uint64_t mask = size == 3 ? ~0ull : (1ull << (8 << size)) - 1;
     uint64_t old, s = gpr(cpu, op->rs);
     if (op->kind == HV_MEM_CAS) {
@@ -493,6 +528,7 @@ static int do_atomic(HvCpu *cpu, const HvMemOp *op, uint64_t va, int el, uint64_
             if (hv_phys_read(cpu->m, pa, &old, bytes)) goto external;
             if (old == (s & mask) && hv_phys_write(cpu->m, pa, &desired, bytes)) goto external;
         }
+        release_target(&target);
         set_gpr(cpu, op->rs, old);
         return 0;
     }
@@ -506,6 +542,7 @@ static int do_atomic(HvCpu *cpu, const HvMemOp *op, uint64_t va, int el, uint64_
         uint64_t n = atomic_result(op->atomic_op, size, old, s);
         if (hv_phys_write(cpu->m, pa, &n, bytes)) goto external;
     }
+    release_target(&target);
     set_gpr(cpu, op->rt, old & mask);
     return 0;
 external:
@@ -516,9 +553,10 @@ external:
 static int do_casp(HvCpu *cpu, const HvMemOp *op, uint64_t va, int el, uint64_t pc) {
     uint32_t esize = 1u << op->size, bytes = esize * 2;
     if (va & (bytes - 1)) return alignment_fault(cpu, va, 1, pc);
-    void *host;
-    uint64_t pa;
-    if (rmw_target(cpu, va, bytes, el, pc, &host, &pa)) return 1;
+    RmwTarget target;
+    if (rmw_target(cpu, va, bytes, el, pc, &target)) return 1;
+    void *host = target.host;
+    uint64_t pa = target.pa;
     uint64_t mask = esize == 8 ? ~0ull : 0xffffffffull;
     uint64_t c0 = gpr(cpu, op->rs) & mask, c1 = gpr(cpu, op->rs + 1) & mask;
     uint64_t n0 = gpr(cpu, op->rt) & mask, n1 = gpr(cpu, op->rt + 1) & mask;
@@ -543,6 +581,7 @@ static int do_casp(HvCpu *cpu, const HvMemOp *op, uint64_t va, int el, uint64_t 
             if (hv_phys_write(cpu->m, pa, &n0, esize) || hv_phys_write(cpu->m, pa + esize, &n1, esize)) goto external;
         }
     }
+    release_target(&target);
     set_gpr(cpu, op->rs, o0);
     set_gpr(cpu, op->rs + 1, o1);
     return 0;
@@ -567,9 +606,10 @@ static int do_exclusive(HvCpu *cpu, const HvMemOp *op, uint64_t va, int el, uint
         if (pair) set_gpr(cpu, op->rt2, cpu->excl_val[1]);
         return 0;
     }
-    void *host;
-    uint64_t pa;
-    if (rmw_target(cpu, va, bytes, el, pc, &host, &pa)) return 1;
+    RmwTarget target;
+    if (rmw_target(cpu, va, bytes, el, pc, &target)) return 1;
+    void *host = target.host;
+    uint64_t pa = target.pa;
     uint64_t mask = esize == 8 ? ~0ull : (1ull << (esize * 8)) - 1;
     uint64_t n0 = gpr(cpu, op->rt) & mask, n1 = pair ? gpr(cpu, op->rt2) & mask : 0;
     int ok = 0;
@@ -588,6 +628,7 @@ static int do_exclusive(HvCpu *cpu, const HvMemOp *op, uint64_t va, int el, uint
                                              __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
         }
     }
+    release_target(&target);
     cpu->excl_addr = ~0ull;
     set_gpr(cpu, op->rs, ok ? 0 : 1);
     return 0;

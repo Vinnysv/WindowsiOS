@@ -19,6 +19,10 @@
 #include "dispatch.h"
 #include "net_slirp.h"
 #include "share.h"
+#if HV_WDDM
+#include "virtio_gpu.h"
+#include "gpu3d_display.h"
+#endif
 #if TARGET_OS_IPHONE
 #include "gpu_link.h"
 #endif
@@ -41,6 +45,38 @@ static CFTypeRef display_layer;
 static int display_layer_set;
 static unsigned display_frame_limit = 60;
 static _Atomic(HvFbDisplay *) display_fb;
+
+#if HV_WDDM
+/* The main thread and the diagnostics queue may still be reading counters
+   when the VM stops. Publish only complete devices and withdraw them before
+   renderer shutdown. Never hold this lock across a GPU or device call that
+   can wait for rendering. */
+static os_unfair_lock gpu_stats_lock = OS_UNFAIR_LOCK_INIT;
+static HvVirtio *stats_gpu;
+static void publish_gpu(HvVirtio *v) {
+    os_unfair_lock_lock(&gpu_stats_lock);
+    stats_gpu = v;
+    os_unfair_lock_unlock(&gpu_stats_lock);
+}
+#endif
+
+int hv_winvm_wddm_stats(uint64_t *commands, uint64_t *submits, uint64_t *errors) {
+    int status = 0;
+    uint64_t count = 0, sent = 0, failed = 0;
+#if HV_WDDM
+    os_unfair_lock_lock(&gpu_stats_lock);
+    if (stats_gpu) {
+        status = hv_virtio_gpu_status(stats_gpu);
+        if (commands || submits || errors)
+            hv_virtio_gpu_stats(stats_gpu, &count, &sent, &failed);
+    }
+    os_unfair_lock_unlock(&gpu_stats_lock);
+#endif
+    if (commands) *commands = count;
+    if (submits) *submits = sent;
+    if (errors) *errors = failed;
+    return status;
+}
 
 static void (*exit_cb)(int reason);
 
@@ -143,6 +179,27 @@ int hv_winvm_display_size(uint32_t *w, uint32_t *h) {
     if (!fb) return -1;
     const uint8_t *px = NULL;
     uint32_t fw = 0, fh = 0, st = 0;
+#if HV_WDDM
+    if (hv3_firmware_forced()) {
+        /* The recovery view must use firmware coordinates even when the
+           driver left an extended VirtIO monitor attached. */
+        pthread_mutex_lock(&fb->mu);
+        if (fb->active && fb->fb_host) {
+            fw = fb->width;
+            fh = fb->height;
+        }
+        pthread_mutex_unlock(&fb->mu);
+        if (!fw || !fh) return -1;
+        if (w) *w = fw;
+        if (h) *h = fh;
+        return 0;
+    }
+    if (hv3_display_size(&fw, &fh)) {
+        if (w) *w = fw;
+        if (h) *h = fh;
+        return 0;
+    }
+#endif
     if (hv_fb_display_lock_frame(fb, &px, &fw, &fh, &st, NULL) != 0) return -1;
     hv_fb_display_unlock_frame(fb);
     if (w) *w = fw;
@@ -165,6 +222,9 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
         return fail(err, errlen, "UEFI firmware (code.fd) and NVRAM (vars.fd) are required.");
 
     atomic_store(&stop_requested, 0);
+#if HV_WDDM
+    publish_gpu(NULL);
+#endif
 
     struct sigaction ill = {.sa_flags = SA_SIGINFO | SA_ONSTACK};
     ill.sa_sigaction = on_ill;
@@ -205,8 +265,14 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
     static const uint8_t mac[6] = {0x02, 0x57, 0x49, 0x4e, 0x00, 0x01};
     if (hv_winvirt_create(&board, &m, cpus, ncpus, ram_bytes, c->prealloc_ram, c->code_fd, c->vars_fd,
                           d0_ptr, d1_ptr, mac, c->enable_sound, c->enable_virtual_display) != 0) {
+#if HV_WDDM
+        if (board.gpu) hv_virtio_gpu_stop(board.gpu);
+#endif
         return fail(err, errlen, "Cannot create virtual ARM64 Windows board (insufficient RAM or missing firmware).");
     }
+#if HV_WDDM
+    publish_gpu(board.gpu);
+#endif
     hv_winvirt_reset_cpu(&board);
 
     share_on = 0;
@@ -362,16 +428,28 @@ int hv_winvm_run_cpu0(void) {
     }
 }
 
-static void *cpu0_thread(void *unused) {
-    (void)unused;
-    int r = hv_winvm_run_cpu0();
+static void finish_vm(void) {
     atomic_store(&stop_requested, 1);
+    if (kicker_started) {
+        pthread_join(kicker, NULL);
+        kicker_started = 0;
+    }
     join_secondaries();
     if (net_on) {
         hv_net_detach();
         net_on = 0;
     }
+#if HV_WDDM
+    publish_gpu(NULL);
+    if (board.gpu) hv_virtio_gpu_stop(board.gpu);
+#endif
     if (board.gpu) hv_virtio_reset(board.gpu);
+}
+
+static void *cpu0_thread(void *unused) {
+    (void)unused;
+    int r = hv_winvm_run_cpu0();
+    finish_vm();
     if (exit_cb) exit_cb(r);
     return NULL;
 }
@@ -385,9 +463,16 @@ void hv_winvm_start(int spawn_cpu0, void (*on_exit)(int reason)) {
         pthread_attr_init(&attr);
         pthread_attr_setstacksize(&attr, 8u << 20);
         pthread_t ct;
-        pthread_create(&ct, &attr, cpu0_thread, NULL);
-        pthread_detach(ct);
+        int rc = pthread_create(&ct, &attr, cpu0_thread, NULL);
         pthread_attr_destroy(&attr);
+        if (rc) {
+            fprintf(stderr, "winvm: cannot start primary CPU: %s\n", strerror(rc));
+            hv_winvm_stop();
+            finish_vm();
+            if (exit_cb) exit_cb(HV_EXIT_HALT);
+            return;
+        }
+        pthread_detach(ct);
     }
 }
 

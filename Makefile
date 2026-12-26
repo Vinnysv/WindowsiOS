@@ -77,6 +77,8 @@ IOS_CC = xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -isy
 IOS_SLIRP_INC ?= ios/deps/include/slirp
 IOS_CFLAGS = -std=c11 -Wall -Wextra -O2 -g -Icore -Ihost -Idevices -I$(IOS_SLIRP_INC)
 IOS_OBJCFLAGS = -fobjc-arc -Wall -Wextra -O2 -g -Icore -Ihost -Idevices
+IOS_CFLAGS += -DHV_WDDM=1
+IOS_OBJCFLAGS += -DHV_WDDM=1
 IB = build/ios
 
 IOS_C_SRC = $(wildcard core/*.c) \

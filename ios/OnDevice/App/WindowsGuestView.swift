@@ -8,6 +8,9 @@ struct WindowsGuestView: View {
     @AppStorage("windows.session.fillsDisplay") private var fillsDisplay = true
     @AppStorage("windows.session.showsLaptopKeyboard") private var showsKeyboard = true
     @AppStorage("windows.session.showsStats") private var showSessionStats = false
+    @AppStorage("windows.experimental3D") private var experimental3D = false
+    @State private var display3D = Display3DStatus()
+    @State private var showing3DStatus = false
     @State private var showingControllerProfiles = false
     @State private var showingPerformance = false
     @State private var benchmarkError: String?
@@ -17,6 +20,42 @@ struct WindowsGuestView: View {
     @State private var zoomResetRequest = 0
     @State private var displayCommandTask: Task<Void, Never>?
     @State private var displayDriverSetupError: String?
+
+    private var wants3D: Bool { vm.localVirtualDisplay && experimental3D }
+
+    // Read only host state so the controls work before a guest driver starts
+    // and remain usable after a failed mode change or a Windows reset.
+    private struct Display3DStatus: Equatable {
+        var renderer = 0
+        var frame = false
+        var firmware = false
+
+        var title: String {
+            guard renderer > 0 else { return "3D Graphics Unavailable" }
+            return frame ? "3D Display Detected" : "3D Renderer Ready"
+        }
+
+        var message: String {
+            guard renderer > 0 else {
+                return "The 3D renderer did not start. Shut down Windows and turn off VirtIO Display before the next boot to use the firmware display."
+            }
+            let api = renderer == 3 ? "Direct3D and Vulkan" : "Direct3D"
+            let status = "The iPhone renderer supports \(api)."
+            if frame {
+                return status + (firmware
+                    ? " A Windows 3D display frame is available. Turn off Show Firmware Display to view it."
+                    : " A Windows 3D display frame is available. Individual apps may still use software rendering.")
+            }
+            return status + " Waiting for a Windows display frame. For first setup, open Setup3D.exe from Shared Files in Windows."
+        }
+    }
+
+    @MainActor private func refresh3DStatus() {
+        let next = Display3DStatus(renderer: WinIOSBridge.shared.wddmStatus,
+                                   frame: hv3_has_frame() != 0,
+                                   firmware: hv3_firmware_forced() != 0)
+        if next != display3D { display3D = next }
+    }
 
     var body: some View {
         GeometryReader { geo in
@@ -106,7 +145,7 @@ struct WindowsGuestView: View {
 
                 // Stay above the guest canvas even when Windows controls are hidden.
                 // Disappearing for a sheet or external display also ends the opt-in.
-                if vm.isVMRunning && !externalDisplay && displayCommandTask == nil &&
+                if vm.isVMRunning && !externalDisplay && !display3D.firmware && displayCommandTask == nil &&
                     !showingControllerProfiles && !showingPerformance && !showingSharedFiles &&
                     vm.activeSafariURL == nil {
                     MetalPreviewControl()
@@ -122,6 +161,14 @@ struct WindowsGuestView: View {
         .preferredColorScheme(.dark)
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
+        .task(id: wants3D && vm.isVMRunning) { @MainActor in
+            guard wants3D && vm.isVMRunning else { return }
+            while !Task.isCancelled {
+                refresh3DStatus()
+                do { try await Task.sleep(for: .seconds(1)) }
+                catch { return }
+            }
+        }
         .onDisappear {
             vm.systemKeyboardVisible = false
             displayCommandTask?.cancel()
@@ -134,6 +181,11 @@ struct WindowsGuestView: View {
                     .padding(.top)
                     .allowsHitTesting(false)
             }
+        }
+        .alert(display3D.title, isPresented: $showing3DStatus) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(display3D.message)
         }
         .alert("Display Driver Setup", isPresented: Binding(
             get: { displayDriverSetupError != nil },
@@ -279,7 +331,25 @@ struct WindowsGuestView: View {
             Button("Performance", systemImage: "speedometer") { showingPerformance = true }
             Button("Shared Files", systemImage: "arrow.left.arrow.right") { showingSharedFiles = true }
             Button("Ctrl Alt Del", systemImage: "keyboard") { WinIOSBridge.shared.sendCtrlAltDel() }
-            if vm.localVirtualDisplay {
+            if wants3D {
+                Button {
+                    refresh3DStatus()
+                    showing3DStatus = true
+                } label: {
+                    Label(display3D.title, systemImage: "info.circle")
+                }
+                Toggle(isOn: Binding(
+                    get: { display3D.firmware },
+                    set: { enabled in
+                        if enabled { glink_preview_enable(0) }
+                        hv3_force_firmware(enabled ? 1 : 0)
+                        refresh3DStatus()
+                    }
+                )) {
+                    Label("Show Firmware Display", systemImage: "display")
+                }
+                .accessibilityIdentifier("session.showFirmwareDisplay")
+            } else if vm.localVirtualDisplay {
                 Button("Install Display Driver", systemImage: "display", action: installDisplayDriver)
                     .disabled(!vm.usbKeyboardReady || displayCommandTask != nil)
                 Button("Use VirtIO Display Only", systemImage: "display") {
@@ -342,6 +412,7 @@ struct WindowsGuestView: View {
     }
 
     private func installDisplayDriver() {
+        guard !wants3D else { return }
         let driverFolder = URL.documentsDirectory.appending(path: "Shared/VirtioDisplay", directoryHint: .isDirectory)
         let driverFiles = ["viogpudo.inf", "viogpudo.cat", "viogpudo.sys"]
         guard driverFiles.allSatisfy({

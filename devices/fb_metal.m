@@ -16,6 +16,9 @@
 #include "fb_damage.h"
 #include "gpu_preview.h"
 #include "gpu_stats.h"
+#if HV_WDDM
+#include "gpu3d_display.h"
+#endif
 #endif
 
 static NSString *const kFbShaderSource =
@@ -38,6 +41,18 @@ static NSString *const kFbShaderSource =
      "    float4 c = tex.sample(s, in.uv);\n"
      "    return float4(c.rgb, 1.0);\n"
      "}\n";
+#if TARGET_OS_IPHONE && HV_WDDM
+static NSString *const kDesktopShaderSource =
+    @"vertex VOut fb3_vs(uint vid [[vertex_id]], constant float4 *rect [[buffer(0)]]) {\n"
+     "    float2 p=float2(float(vid&1u),float(vid>>1));\n"
+     "    VOut o; o.pos=float4(rect[0].xy+p*rect[0].zw,0,1);\n"
+     "    o.uv=rect[1].xy+p*rect[1].zw; return o;\n"
+     "}\n"
+     "fragment float4 fb3_cursor(VOut in [[stage_in]], texture2d<float> tex [[texture(0)]]) {\n"
+     "    constexpr sampler s(filter::linear, address::clamp_to_edge);\n"
+     "    return tex.sample(s, in.uv);\n"
+     "}\n";
+#endif
 
 @interface HvFbMetalPresenter : NSObject {
 @public
@@ -70,6 +85,11 @@ static NSString *const kFbShaderSource =
     BOOL wasPreview;
     __weak id<MTLTexture> lastPreview;
     uint32_t lastSequence;
+#if HV_WDDM
+    id<MTLRenderPipelineState> screen3D, pointer3D;
+    uint64_t lastDesktopFrame;
+    BOOL wasFirmware;
+#endif
 #endif
 }
 - (instancetype)initWithDisplay:(HvFbDisplay *)display;
@@ -179,6 +199,58 @@ static NSString *const kFbShaderSource =
     hv_fb_damage_destroy(&damage);
 }
 
+#if HV_WDDM
+/* Do not compile the additional pipeline states while the legacy display
+   is in use. Hardware scanout already belongs to Metal, so presenting it
+   involves no staging copy or CPU cursor blend. */
+- (BOOL)prepareScanout {
+    if (screen3D && pointer3D) return YES;
+    NSString *code = [kFbShaderSource stringByAppendingString:kDesktopShaderSource];
+    id<MTLLibrary> shaderLibrary = [device newLibraryWithSource:code options:nil error:NULL];
+    if (!shaderLibrary) return NO;
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [shaderLibrary newFunctionWithName:@"fb3_vs"];
+    pd.fragmentFunction = [shaderLibrary newFunctionWithName:@"fb_fs"];
+    MTLRenderPipelineColorAttachmentDescriptor *ca = pd.colorAttachments[0];
+    ca.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    screen3D = [device newRenderPipelineStateWithDescriptor:pd error:NULL];
+    pd.fragmentFunction = [shaderLibrary newFunctionWithName:@"fb3_cursor"];
+    ca.blendingEnabled = YES;
+    ca.sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+    ca.destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    ca.sourceAlphaBlendFactor = MTLBlendFactorOne;
+    ca.destinationAlphaBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+    pointer3D = [device newRenderPipelineStateWithDescriptor:pd error:NULL];
+    return screen3D && pointer3D;
+}
+
+- (void)encodeScanout:(id<MTLRenderCommandEncoder>)enc source:(id<MTLTexture>)source
+                frame:(Hv3Frame)frame scale:(const float *)scale cursor:(id<MTLTexture>)cursor
+                 size:(CGSize)size {
+    float sx=scale[0], sy=scale[1];
+    float rect[8]={-sx,sy,2*sx,-2*sy,
+                   (float)frame.x/source.width,(float)frame.y/source.height,
+                   (float)frame.width/source.width,(float)frame.height/source.height};
+    [enc setRenderPipelineState:screen3D];
+    [enc setVertexBytes:rect length:sizeof rect atIndex:0];
+    [enc setFragmentTexture:source atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+    if (!cursor || cursor.device!=device || frame.cursor_x >= frame.width ||
+        frame.cursor_y >= frame.height || frame.cursor_x <= -(int64_t)cursor.width ||
+        frame.cursor_y <= -(int64_t)cursor.height) return;
+    /* Clip to the desktop, including any letterbox. */
+    NSUInteger x=(NSUInteger)(size.width*(1-sx)*.5);
+    NSUInteger y=(NSUInteger)(size.height*(1-sy)*.5);
+    [enc setScissorRect:(MTLScissorRect){x,y,(NSUInteger)size.width-2*x,(NSUInteger)size.height-2*y}];
+    float icon[8]={sx*(2.f*frame.cursor_x/frame.width-1),sy*(1-2.f*frame.cursor_y/frame.height),
+                   sx*2*cursor.width/frame.width,-sy*2*cursor.height/frame.height,0,0,1,1};
+    [enc setRenderPipelineState:pointer3D];
+    [enc setVertexBytes:icon length:sizeof icon atIndex:0];
+    [enc setFragmentTexture:cursor atIndex:0];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+}
+#endif
+
 // All desktop blits and reads of the private texture are ordered on queue.
 // A staging buffer belongs to a single frame until its completion handler
 // releases that slot. If both slots are occupied, the next tick samples the
@@ -243,12 +315,35 @@ static NSString *const kFbShaderSource =
         BOOL fill = [curLayer.contentsGravity isEqualToString:kCAGravityResize];
         BOOL resized = target != submittedID || !CGSizeEqualToSize(size, lastDrawableSize) || fill != lastFillsDisplay;
         uint32_t sequence = 0;
-        id<MTLTexture> source = glink_preview_enabled() ? glink_acquire(&sequence) : nil;
+        BOOL firmware=NO, native=NO;
+#if HV_WDDM
+        firmware=hv3_firmware_forced();
+        resized |= firmware!=wasFirmware;
+        Hv3Frame frame={0};
+        id<MTLTexture> cursor=nil;
+        id owner=nil;
+#endif
+        id<MTLTexture> source = !firmware && glink_preview_enabled() ? glink_acquire(&sequence) : nil;
         if (source && (source.device != device || source.pixelFormat != MTLPixelFormatBGRA8Unorm)) source = nil;
         BOOL preview = source != nil;
+#if HV_WDDM
+        if (!firmware && !preview) {
+            source=hv3_frame(&frame,&cursor,&owner);
+            native=source && source.device==device;
+        }
+        if (!native && lastDesktopFrame) resized=YES;
+#endif
         BOOL clearOnly = NO;
         uint64_t generation = 0;
-        if (preview) {
+        if (native) {
+#if HV_WDDM
+            if (!resized && frame.generation==lastDesktopFrame) {
+                [self backOffWhenIdle];
+                os_unfair_lock_unlock(&lock);
+                return;
+            }
+#endif
+        } else if (preview) {
             // Keep a strong reference through encoding. A new session can
             // reuse sequence numbers, so compare the texture identity too.
             if (!resized && wasPreview && source == lastPreview && sequence == lastSequence) {
@@ -260,6 +355,9 @@ static NSString *const kFbShaderSource =
             const uint8_t *px = NULL;
             uint32_t w = 0, h = 0, stride = 0;
             if (hv_fb_display_lock_frame(fb, &px, &w, &h, &stride, &generation) == 0) {
+                if (firmware && fb->active && fb->fb_host) {
+                    px=fb->fb_host; w=fb->width; h=fb->height; stride=fb->stride; generation=0;
+                }
                 BOOL same = texture && texW == w && texH == h && generation &&
                             lastFrameWasScanout && lastHash == generation && !damage.invalid && !damage.count;
                 int changed = same ? 0 : hv_fb_damage_scan(&damage, px, w, h, stride, !texture);
@@ -282,6 +380,12 @@ static NSString *const kFbShaderSource =
         }
         os_unfair_lock_unlock(&lock);
 
+#if HV_WDDM
+        if (native && ![self prepareScanout]) {
+            hv3_force_firmware(1);
+            return;
+        }
+#endif
         // Drawable acquisition can stall while UIKit detaches or rotates
         // a layer. Hold neither framebuffer nor presenter lock while waiting.
         id<CAMetalDrawable> drawable = [curLayer nextDrawable];
@@ -289,7 +393,7 @@ static NSString *const kFbShaderSource =
         id<MTLCommandBuffer> cb = [queue commandBuffer];
         if (!cb) return;
         uint64_t bytes = 0;
-        if (!preview && !clearOnly) {
+        if (!native && !preview && !clearOnly) {
             if (damage.count && ![self uploadDesktop:cb slot:slot bytes:&bytes]) {
                 hv_fb_damage_invalidate(&damage);
                 return;
@@ -306,24 +410,43 @@ static NSString *const kFbShaderSource =
         if (source) {
             float dstAspect = (float)(size.width / size.height);
             float srcAspect = (float)source.width / (float)source.height;
+#if HV_WDDM
+            if (native) srcAspect=(float)frame.width/frame.height;
+#endif
             float scale[2] = {1, 1};
             if (!fill) {
                 if (dstAspect > srcAspect) scale[0] = srcAspect / dstAspect;
                 else scale[1] = dstAspect / srcAspect;
             }
-            [enc setRenderPipelineState:pipeline];
-            [enc setVertexBytes:scale length:sizeof(scale) atIndex:0];
-            [enc setFragmentTexture:source atIndex:0];
-            [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+#if HV_WDDM
+            if (native) {
+                CGSize actual=CGSizeMake(drawable.texture.width, drawable.texture.height);
+                [self encodeScanout:enc source:source frame:frame scale:scale cursor:cursor size:actual];
+            } else
+#endif
+            {
+                [enc setRenderPipelineState:pipeline];
+                [enc setVertexBytes:scale length:sizeof(scale) atIndex:0];
+                [enc setFragmentTexture:source atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangleStrip vertexStart:0 vertexCount:4];
+            }
         }
         [enc endEncoding];
         os_unfair_lock_lock(&lock);
-        if (target != targetID || (preview && (!glink_preview_enabled() || !glink_preview_available()))) {
+        if (target != targetID ||
+#if HV_WDDM
+            (firmware != hv3_firmware_forced()) || (native && !hv3_has_frame()) ||
+#endif
+            (preview && (!glink_preview_enabled() || !glink_preview_available()))) {
             os_unfair_lock_unlock(&lock);
             return;
         }
         atomic_fetch_or_explicit(&inFlight, mask, memory_order_relaxed);
         [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+#if HV_WDDM
+            __attribute__((objc_precise_lifetime)) id lease=owner;
+            (void)lease;
+#endif
             if (completed.status != MTLCommandBufferStatusCompleted)
                 atomic_store_explicit(&self->failed, true, memory_order_release);
             atomic_fetch_and_explicit(&self->inFlight, ~mask, memory_order_release);
@@ -336,10 +459,14 @@ static NSString *const kFbShaderSource =
         glink_stats_submitted(bytes, preview);
         if (bytes) hv_fb_damage_commit(&damage);
         if (clearOnly) hv_fb_damage_invalidate(&damage);
-        if (!preview) {
+        if (!native && !preview) {
             lastHash = generation;
             lastFrameWasScanout = generation != 0;
         }
+#if HV_WDDM
+        lastDesktopFrame=native ? frame.generation : 0;
+        wasFirmware=firmware;
+#endif
         wasPreview = preview;
         lastPreview = preview ? source : nil;
         lastSequence = sequence;

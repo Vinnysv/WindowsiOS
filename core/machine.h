@@ -308,6 +308,8 @@ typedef struct HvMachine {
     /* --profile: host PCs of the CPU thread sampled every millisecond, drained by the stats line. */
     uint64_t *prof;
     uint32_t prof_head, prof_tail;
+    /* Optional non-executable PCI window. Kept out of ordinary RAM and TLBs. */
+    struct { uint64_t base; void *aperture; } gpu_window;
 } HvMachine;
 
 /* Only a data slot may lead out of the retained bank. Its address is fixed

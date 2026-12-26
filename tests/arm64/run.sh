@@ -15,7 +15,12 @@ python3 tests/arm64/extra_cases.py
 b=build/armtest
 flags=("${cross[@]}" -D_GNU_SOURCE -Itests/arm64 -Icore -Ihost -Idevices -Itests "-I$b" -O2 -g -pthread -march=armv8.4-a -std=gnu11 -Wno-format)
 objs=()
-for file in core/{classify,operands,translate,mmu,memop,exception,sysreg,machine}.c "$b/dispatch.c" tests/arm64/region.c "$b/enter.S" "$b/harness.S"; do
+mapping=()
+if [[ ${REFERENCE_ONLY:-0} != 1 ]]; then
+    flags+=(-DHV_WDDM=1)
+    mapping=(devices/gpu3d_aperture.c)
+fi
+for file in core/{classify,operands,translate,mmu,memop,exception,sysreg,machine}.c "${mapping[@]}" "$b/dispatch.c" tests/arm64/region.c "$b/enter.S" "$b/harness.S"; do
     opts=()
     if [[ "$file" == core/mmu.c ]]; then opts=(-mgeneral-regs-only); fi
     obj="$b/$(basename "$file").o"
@@ -44,9 +49,10 @@ done
 clang "${flags[@]}" tests/arm64/memory_bench.c "${objs[@]}" -no-pie -ldl -lm -o "$b/memory"
 clang "${flags[@]}" tests/arm64/nvme_bench.c "${storage[@]}" "${objs[@]}" -no-pie -ldl -lm -o "$b/storage"
 if [[ ${REFERENCE_ONLY:-0} == 1 ]]; then exit 0; fi
+clang "${flags[@]}" -DTEST_CPU=1 tests/wddm/aperture.c "${objs[@]}" -no-pie -ldl -lm -o "$b/cpu_aperture"
 clang "${flags[@]}" tests/arm64/iov_test.c host/disk.c "${objs[@]}" -Wl,--wrap=pread,--wrap=pwrite,--wrap=preadv,--wrap=pwritev -no-pie -ldl -lm -o "$b/iov"
 clang "${flags[@]}" tests/arm64/nvme_test.c "${storage[@]}" "${objs[@]}" -no-pie -ldl -lm -o "$b/nvme"
-for name in cache fault compile burst plan chase asid; do
+for name in cache fault compile burst plan chase asid aperture; do
     clang "${flags[@]}" "tests/arm64/${name}_test.c" "${objs[@]}" -no-pie -ldl -lm -o "$b/$name"
 done
 for name in counted_fault split_fault vector_fault; do
@@ -81,8 +87,10 @@ for layout in 0 1; do
     HV_DENSE_READ=$layout run_suite counted_fault
     HV_DENSE_READ=$layout run_suite vector_fault
     HV_DENSE_READ=$layout run_suite chase
+    HV_DENSE_READ=$layout run_suite aperture
 done
 HV_TLBT=0 HV_DENSE_READ=1 run_suite mmu
+run_suite cpu_aperture
 if [[ ${COMPARE_FROZEN:-0} == 1 && -z "${run[*]}" ]]; then
     for version in 108 109 112; do
         ref="build/reference$version"

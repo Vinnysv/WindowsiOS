@@ -26,6 +26,9 @@ void hv_pci_init(HvPciDev *d, uint16_t vendor, uint16_t device, uint32_t class_r
                  uint16_t sub_id) {
     memset(d->config, 0, sizeof d->config);
     memset(d->wmask, 0, sizeof d->wmask);
+#if HV_WDDM
+    d->on_decode_change = NULL;
+#endif
     put16(d->config + 0x00, vendor);
     put16(d->config + 0x02, device);
     put32(d->config + 0x08, class_rev);
@@ -198,6 +201,15 @@ static uint64_t ecam_read(void *opaque, uint64_t off, unsigned size) {
     return v;
 }
 
+#if HV_WDDM
+static void decode_changed(HvPcie *p) {
+    for (int i = 0; i < HV_PCI_SLOTS; i++) {
+        HvPciDev *d = p->dev[i];
+        if (d && d->on_decode_change) d->on_decode_change(d);
+    }
+}
+#endif
+
 static void ecam_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     HvPcie *p = opaque;
     uint32_t bus = (uint32_t)(off >> 20), slot = (off >> 15) & 31, fn = (off >> 12) & 7, reg = off & 0xfff;
@@ -218,6 +230,10 @@ static void ecam_write(void *opaque, uint64_t off, uint64_t v, unsigned size) {
     }
     if (d->msix_cap && (old_msix ^ new_msix)) msix_check_pending(d);
     if (d->on_config_write) d->on_config_write(d);
+#if HV_WDDM
+    if (((old_cmd ^ get16(d->config + PCI_COMMAND)) & CMD_MEMORY) ||
+        (reg < 0x28 && reg + size > 0x10)) decode_changed(p);
+#endif
 }
 
 static HvPciDev *bar_lookup(HvPcie *p, uint64_t pa, int *bar, uint64_t *off) {
@@ -360,6 +376,9 @@ void hv_pcie_reset(HvPcie *p) {
                 d->msix_table[i] = (HvPciMsixEntry){.ctrl = 1};
         }
     }
+#if HV_WDDM
+    decode_changed(p);
+#endif
 }
 
 HvPcie *hv_pcie_create(HvMachine *m, HvGic *gic, uint64_t ecam_pa, uint64_t ecam_size, uint64_t mmio_pa,

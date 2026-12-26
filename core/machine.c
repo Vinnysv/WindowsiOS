@@ -1,4 +1,7 @@
 #include "machine.h"
+#ifdef HV_WDDM
+#include "gpu_memory.h"
+#endif
 
 #include <mach/mach_time.h>
 #include <sched.h>
@@ -417,6 +420,8 @@ HvMmio *hv_mmio_lookup(HvMachine *m, uint64_t pa) {
     return NULL;
 }
 
+/* Only permanent RAM may escape as a raw pointer. Renderer mappings are
+   transient and must never enter the TLB, ASID cache or instruction fetch. */
 void *hv_phys_ptr(HvMachine *m, uint64_t pa, uint64_t len) {
     HvRam *r = hv_ram_lookup(m, pa);
     if (!r || pa + len - r->pa > r->size) return NULL;
@@ -430,6 +435,9 @@ int hv_phys_read(HvMachine *m, uint64_t pa, void *buf, unsigned len) {
         memcpy(buf, p, len);
         return 0;
     }
+#ifdef HV_WDDM
+    if (hv_gpu_contains(m, pa)) return hv_gpu_xfer(m, pa, buf, len, 0) == 1 ? 0 : -1;
+#endif
     HvMmio *d = hv_mmio_lookup(m, pa);
     if (!d || len > 8) return -1;
     if (!d->self_locked) hv_dev_lock(m);
@@ -460,6 +468,9 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
         memcpy(r->host + off, buf, len);
         return 0;
     }
+#ifdef HV_WDDM
+    if (hv_gpu_contains(m, pa)) return hv_gpu_xfer(m, pa, (void *)buf, len, 1) == 1 ? 0 : -1;
+#endif
     HvMmio *d = hv_mmio_lookup(m, pa);
     if (!d || len > 8) return -1;
     uint64_t v = 0;

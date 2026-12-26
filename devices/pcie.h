@@ -40,6 +40,11 @@ typedef struct HvPciDev {
     uint64_t (*bar_read)(struct HvPciDev *d, int bar, uint64_t off, unsigned size);
     void (*bar_write)(struct HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned size);
     void (*on_config_write)(struct HvPciDev *d);
+#if HV_WDDM
+    /* Direct mappings bypass bar_lookup, so a conflicting BAR on another
+       device must notify the direct mapping owner as well. */
+    void (*on_decode_change)(struct HvPciDev *d);
+#endif
 } HvPciDev;
 
 typedef struct HvPcie {

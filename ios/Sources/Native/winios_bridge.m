@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0-or-later */
 #import "winios_bridge.h"
 #include "gpu_stats.h"
+#include "gpu3d.h"
 
 #include "hvsparse.h"
 #include "share.h"
@@ -18,12 +19,14 @@
 #include <math.h>
 #include <os/lock.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <sys/stat.h>
 
 static WinIOSBridge *s_shared_bridge = nil;
 
 @interface WinIOSBridge () {
     BOOL _vmRunning;
+    BOOL _wddmRequested;
     BOOL _unpacking;
     double _unpackProgress;
     NSString *_vmStatus;
@@ -296,6 +299,12 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     return _vmStatus;
 }
 
+- (NSInteger)wddmStatus {
+    if (!_vmRunning || !_wddmRequested) return 0;
+    int status = hv_winvm_wddm_stats(NULL, NULL, NULL);
+    return status > 0 ? status : -1;
+}
+
 - (uint32_t)framebufferWidth {
     uint32_t w = 0, h = 0;
     if (_vmRunning && hv_winvm_display_size(&w, &h) == 0) return w;
@@ -545,6 +554,15 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     NSString *displayKey = [[NSUUID alloc] initWithUUIDString:machineID] ?
         [@"windows.vm.virtualDisplay." stringByAppendingString:machineID] : @"windows.vm.virtualDisplay";
     BOOL virtualDisplay = [[NSUserDefaults standardUserDefaults] boolForKey:displayKey];
+    /* Apply the opt-in only at boot. Reset the environment explicitly so
+       a prior VM's selected adapter cannot leak into another session. */
+    _wddmRequested = virtualDisplay && [NSUserDefaults.standardUserDefaults boolForKey:@"windows.experimental3D"];
+    if (setenv("HV_WINDOWS_3D", _wddmRequested ? "1" : "0", 1) != 0) {
+        _vmStatus = @"Unable to configure the virtual display. Restart Windows iOS.";
+        dispatch_async(_diagQueue, ^{ [self writeDiagnosticsSnapshot]; });
+        [self notifyChanged];
+        return;
+    }
 
     _configuredRamMB = ramMB;
     _configuredCPUs = guest_cpu_count(performance_profile());
@@ -594,6 +612,12 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     _lastWfiTicks = 0;
     _lastWfiIdlePct = 0.0;
     _vmStatus = [NSString stringWithFormat:@"Running Windows 11 ARM64 (%d vCPUs, %llu MB RAM)", _configuredCPUs, _configuredRamMB];
+    if (_wddmRequested) {
+        NSInteger status = self.wddmStatus;
+        NSString *renderer = status == 3 ? @"Direct3D and Vulkan host ready" :
+                             status == 1 ? @"Direct3D host ready" : @"3D unavailable, using firmware display";
+        _vmStatus = [_vmStatus stringByAppendingFormat:@" · %@", renderer];
+    }
     [[UIApplication sharedApplication] setIdleTimerDisabled:YES];
 
     hv_winvm_start(1, vm_exit_trampoline);
@@ -662,6 +686,12 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     if (running && hv_winvm_display_size(&w, &h) != 0) w = h = 0;
     uint64_t frames = [self presentedFrames];
     GLDisplayStats displayStats = glink_stats_snapshot();
+    uint64_t wddmCommands = 0, wddmSubmits = 0, wddmErrors = 0;
+    int wddmStatus = 0;
+    if (running && _wddmRequested) {
+        wddmStatus = hv_winvm_wddm_stats(&wddmCommands, &wddmSubmits, &wddmErrors);
+        if (!wddmStatus) wddmStatus = -1;
+    }
 
     int kbdReady = 0, tabReady = 0;
     uint64_t usbDelivered = 0;
@@ -750,6 +780,11 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"gpu_present_intervals: %llu\n"
         @"gpu_interval_us: %llu\n"
         @"gpu_missing_present_time: %llu\n"
+        @"wddm_status: %d\n"
+        @"wddm_phase: %d\n"
+        @"wddm_commands: %llu\n"
+        @"wddm_submits: %llu\n"
+        @"wddm_errors: %llu\n"
         @"usb_kbd_ready: %d\n"
         @"usb_tab_ready: %d\n"
         @"usb_delivered: %llu\n"
@@ -808,6 +843,11 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         displayStats.present_intervals,
         displayStats.interval_us,
         displayStats.missing_present_time,
+        wddmStatus,
+        _wddmRequested ? hv3_runtime_status() : 0,
+        wddmCommands,
+        wddmSubmits,
+        wddmErrors,
         kbdReady,
         tabReady,
         usbDelivered,

@@ -2,3 +2,4 @@
 #import "winios_bridge.h"
 #include "winios_jit.h"
 #include "gpu_preview.h"
+#include "gpu3d_display.h"

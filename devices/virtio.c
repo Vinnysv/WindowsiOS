@@ -1,4 +1,8 @@
 #include "virtio.h"
+#if HV_WDDM
+#include "gpu3d.h"
+#include "gpu_memory.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -171,6 +175,59 @@ void hv_virtio_enable_msix(HvVirtio *v) {
     hv_pci_add_msix(&v->pci, 0x84, 0, 0, 0x800, v->nq + 1);
 }
 
+#if HV_WDDM
+_Static_assert(H3_BAR_SIZE == HV_GPU_WINDOW_BYTES, "PCI and CPU aperture lengths must match");
+
+static void update_gpu_bar(HvPciDev *d) {
+    HvPcie *p = d->bus;
+    if (!p) return;
+    uint64_t base = hv_pci_bar_addr(d, H3_BAR);
+    /* Refuse sizing probes, wraparound, RAM, and the low PCI window. */
+    int active = hv_pci_mem_enabled(d) && base && !(base & (H3_BAR_SIZE - 1)) &&
+                 base <= UINT64_MAX - (H3_BAR_SIZE - 1) && base >= p->high_mmio_base &&
+                 p->high_mmio_size >= H3_BAR_SIZE &&
+                 base - p->high_mmio_base <= p->high_mmio_size - H3_BAR_SIZE;
+    for (int s = 0; active && s < HV_PCI_SLOTS; s++) {
+        HvPciDev *other = p->dev[s];
+        if (!other || !hv_pci_mem_enabled(other)) continue;
+        for (int b = 0; b < 6; b++) {
+            if (!other->bar_size[b] || (other == d && b == H3_BAR)) continue;
+            uint64_t addr = hv_pci_bar_addr(other, b);
+            if (addr && (addr - base < H3_BAR_SIZE || base - addr < other->bar_size[b])) {
+                active = 0;
+                break;
+            }
+        }
+    }
+    hv_gpu_bar_update(p->m, active ? base : 0, active);
+}
+
+void hv3_add_shm(HvVirtio *v) {
+    /* MSI-X occupies [0x84,0x90). Keep its BAR, queue vectors, and the
+       complete existing capability chain intact. The 64-bit region starts
+       at byte zero of BAR2/3. Its PCI address is assigned later via ECAM. */
+    HvPciDev *d = &v->pci;
+    if (d->on_decode_change == update_gpu_bar) return;
+    const uint8_t at = 0x90;
+    uint8_t *c = d->config + at;
+    hv_pci_add_bar_flags(d, H3_BAR, H3_BAR_SIZE, 1, 1);
+    memset(c, 0, 24);
+    c[0] = 0x09; /* vendor-specific PCI capability */
+    c[1] = d->config[0x34];
+    c[2] = 24;   /* sizeof(struct virtio_pci_cap64) */
+    c[3] = 8;    /* VIRTIO_PCI_CAP_SHARED_MEMORY_CFG */
+    c[4] = H3_BAR;
+    c[5] = 1;    /* VIRTIO_GPU_SHM_ID_HOST_VISIBLE */
+    uint32_t low = (uint32_t)H3_BAR_SIZE, high = (uint32_t)(H3_BAR_SIZE >> 32);
+    memcpy(c + 12, &low, sizeof low);
+    memcpy(c + 20, &high, sizeof high);
+    d->config[0x34] = at;
+    v->max_segments = HV_VIRTQ_MAX_SEGS;
+    d->on_decode_change = update_gpu_bar;
+    update_gpu_bar(d);
+}
+#endif
+
 void hv_virtio_interrupt(HvVirtio *v) {
     v->isr |= 1;
     hv_pci_set_intx(&v->pci, 1);
@@ -204,6 +261,11 @@ int hv_virtq_pop(HvVirtio *v, int qi, HvVirtqElem *e) {
     }
     q->last_avail++;
     if (q->out[head]) {
+#if HV_WDDM
+        /* A 3D fence may still hold this head. Drop the duplicate without
+           publishing a completion or clearing the first request's slot. */
+        if (v->pci.on_decode_change == update_gpu_bar) return 0;
+#endif
         static int said;
         if (said++ < 10)
             fprintf(stderr, "virtio %04x q%d: head %u taken again while still outstanding\n",
@@ -215,7 +277,11 @@ int hv_virtq_pop(HvVirtio *v, int qi, HvVirtqElem *e) {
     uint64_t table = q->desc;
     uint32_t count = q->size;
     uint16_t i = head;
-    for (uint32_t steps = 0; steps < HV_VIRTQ_MAX_SEGS; steps++) {
+    uint32_t limit = HV_VIRTQ_DEFAULT_SEGS;
+#if HV_WDDM
+    if (v->max_segments == HV_VIRTQ_MAX_SEGS) limit = HV_VIRTQ_MAX_SEGS;
+#endif
+    for (uint32_t steps = 0; steps < limit; steps++) {
         if (i >= count) return -1;
         uint8_t *d = hv_phys_ptr(v->m, table + 16u * i, 16);
         if (!d) return -1;

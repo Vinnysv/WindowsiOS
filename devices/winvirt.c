@@ -96,6 +96,11 @@ static uint64_t tick_locked(HvMachine *m, HvCpu *cpu) {
     if (cpu->index != 0) return deadline;
     hv_pl031_tick(b->rtc);
     if (b->poll) b->poll();
+#if HV_WDDM
+    /* Retire rendering fences and publish queue completions on CPU0 under
+       the device lock. The renderer never writes a guest descriptor itself. */
+    if (b->gpu) hv_virtio_gpu_poll(b->gpu);
+#endif
     hv_xhci_poll(b->usb);
     if (b->hda) hv_hda_poll(b->hda);
     if (b->snd) hv_virtio_snd_poll(b->snd);

@@ -10,7 +10,13 @@
    driver notifies. */
 #define HV_VIRTQ_MAX 4
 #define HV_VIRTQ_MAX_SIZE 1024
-#define HV_VIRTQ_MAX_SEGS 128
+#define HV_VIRTQ_DEFAULT_SEGS 128
+#if HV_WDDM
+/* viogpu3d builds a scatter/gather list of up to 256 descriptors. */
+#define HV_VIRTQ_MAX_SEGS 256
+#else
+#define HV_VIRTQ_MAX_SEGS HV_VIRTQ_DEFAULT_SEGS
+#endif
 
 #define HV_VIRTIO_F_VERSION_1 (1ull << 32)
 
@@ -39,6 +45,9 @@ typedef struct HvVirtio {
     uint32_t dfsel, gfsel;
     uint8_t status, isr, config_gen;
     uint16_t qsel, nq, config_msix_vector;
+#if HV_WDDM
+    uint16_t max_segments;
+#endif
     HvVirtq q[HV_VIRTQ_MAX];
     uint8_t config[256];
     uint32_t config_len;

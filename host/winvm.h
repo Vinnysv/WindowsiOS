@@ -39,6 +39,9 @@ void hv_winvm_set_display_layer(void *ca_metal_layer);
 void hv_winvm_set_display_frame_limit(unsigned fps);
 int hv_winvm_display_size(uint32_t *w, uint32_t *h);
 uint64_t hv_winvm_display_frames(void);
+/* Host renderer readiness, independent of whether a Windows driver has
+   loaded: 0 off, -1 unavailable, 1 Neptune, 3 Neptune and Venus. */
+int hv_winvm_wddm_stats(uint64_t *commands, uint64_t *submits, uint64_t *errors);
 int hv_winvm_save_png(const char *path);
 
 /* Input hooks (any thread) */

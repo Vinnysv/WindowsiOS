@@ -4,7 +4,11 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* VirtIO 1.2 §5.7, split queues and little-endian 2D commands. */
+#if HV_WDDM
+#include "gpu3d.h"
+#endif
+
+/* VirtIO 1.2 §5.7, split queues and little-endian commands. */
 enum {
     GPU_GET_DISPLAY_INFO = 0x0100,
     GPU_CREATE_2D = 0x0101,
@@ -28,7 +32,9 @@ enum {
     GPU_FORMAT_BGRA = 1,
     GPU_FORMAT_BGRX = 2,
     GPU_FLAG_FENCE = 1,
+    GPU_FLAG_RING = 2,
     GPU_FEATURE_EDID = 1 << 1,
+    GPU_FEATURE_3D = (1 << 0) | (1 << 3) | (1 << 4), /* VIRGL, RESOURCE_BLOB, CONTEXT_INIT */
     GPU_DEFAULT_WIDTH = 1280,
     GPU_DEFAULT_HEIGHT = 960,
     GPU_MAX_RESOURCES = 32,
@@ -66,9 +72,68 @@ typedef struct HvGpu {
     uint32_t scanout_id;
     GpuRect scanout;
     uint8_t edid[128];
+#if HV_WDDM
+    Hv3 *renderer;
+#endif
+    /* The diagnostics thread never follows a renderer pointer during shutdown. */
+    int status;
+    uint64_t commands, submits, errors;
 } HvGpu;
 
 _Static_assert(sizeof(GpuHeader) == 24, "VirtIO GPU control header");
+
+int hv_virtio_gpu_status(HvVirtio *v) {
+    HvGpu *gpu = v ? v->dev : NULL;
+    return gpu ? __atomic_load_n(&gpu->status, __ATOMIC_ACQUIRE) : 0;
+}
+
+void hv_virtio_gpu_stats(HvVirtio *v, uint64_t *commands, uint64_t *submits, uint64_t *errors) {
+    HvGpu *gpu = v ? v->dev : NULL;
+    if (commands) *commands = gpu ? __atomic_load_n(&gpu->commands, __ATOMIC_RELAXED) : 0;
+    if (submits) *submits = gpu ? __atomic_load_n(&gpu->submits, __ATOMIC_RELAXED) : 0;
+    if (errors) *errors = gpu ? __atomic_load_n(&gpu->errors, __ATOMIC_RELAXED) : 0;
+}
+
+#if HV_WDDM
+static void publish_stats(HvGpu *gpu) {
+    const Hv3 *g = gpu->renderer;
+    __atomic_store_n(&gpu->commands, __atomic_load_n(&g->commands, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    __atomic_store_n(&gpu->submits, __atomic_load_n(&g->submits, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+    __atomic_store_n(&gpu->errors, __atomic_load_n(&g->errors, __ATOMIC_RELAXED), __ATOMIC_RELAXED);
+}
+
+static int uses_3d(const HvGpu *gpu) {
+    return gpu->renderer && gpu->renderer->ncaps &&
+           (gpu->virtio.driver_features & GPU_FEATURE_3D) == GPU_FEATURE_3D;
+}
+#endif
+
+void hv_virtio_gpu_poll(HvVirtio *v) {
+#if HV_WDDM
+    HvGpu *gpu = v ? v->dev : NULL;
+    if (!gpu || !uses_3d(gpu) || !hv3_fences_pending(gpu->renderer)) return;
+    if (hv3_egl_bind(gpu->renderer) != 0) return;
+    hv3_poll(gpu->renderer);
+    hv3_egl_unbind(gpu->renderer);
+    publish_stats(gpu);
+#else
+    (void)v;
+#endif
+}
+
+void hv_virtio_gpu_stop(HvVirtio *v) {
+#if HV_WDDM
+    HvGpu *gpu = v ? v->dev : NULL;
+    if (!gpu || !gpu->renderer) return;
+    Hv3 *renderer = gpu->renderer;
+    publish_stats(gpu);
+    gpu->renderer = NULL;
+    __atomic_store_n(&gpu->status, 0, __ATOMIC_RELEASE);
+    hv3_stop(renderer);
+#else
+    (void)v;
+#endif
+}
 
 static void detailed_timing(uint8_t *d, uint32_t w, uint32_t h) {
     /* Synthetic 60 Hz timing with reduced blanking for the virtual connector. */
@@ -145,6 +210,13 @@ static void free_resource(HvGpu *gpu, GpuResource *res) {
 
 static void gpu_reset(HvVirtio *v) {
     HvGpu *gpu = v->dev;
+#if HV_WDDM
+    if (gpu->renderer && gpu->renderer->ncaps) {
+        hv3_reset(gpu->renderer);
+        if (!gpu->renderer->ncaps) __atomic_store_n(&gpu->status, -1, __ATOMIC_RELEASE);
+        publish_stats(gpu);
+    }
+#endif
     for (size_t i = 0; i < GPU_MAX_RESOURCES; i++) free_resource(gpu, &gpu->resources[i]);
     hv_fb_display_set_cursor(gpu->display, 0, 0, 0, 0, NULL);
 }
@@ -304,10 +376,14 @@ static uint32_t set_scanout(HvGpu *gpu, uint32_t head, uint32_t id, GpuRect rect
     return GPU_OK;
 }
 
-static uint32_t gpu_control(HvVirtio *v, const HvVirtqElem *elem) {
+static int gpu_control(HvVirtio *v, const HvVirtqElem *elem) {
     HvGpu *gpu = v->dev;
     GpuHeader request;
     if (hv_virtq_read(v, elem, 0, &request, sizeof request) != sizeof request) return 0;
+#if HV_WDDM
+    if (uses_3d(gpu) && request.type != GPU_GET_DISPLAY_INFO && request.type != GPU_GET_EDID)
+        return hv3_control(gpu->renderer, elem);
+#endif
     union {
         GpuHeader header;
         struct {
@@ -318,6 +394,10 @@ static uint32_t gpu_control(HvVirtio *v, const HvVirtqElem *elem) {
     } response = {0};
     response.header.type = GPU_ERR_PARAMETER;
     response.header.flags = request.flags & GPU_FLAG_FENCE;
+    if ((v->driver_features & (1u << 4)) && (request.flags & GPU_FLAG_RING)) {
+        response.header.flags |= GPU_FLAG_RING;
+        response.header.ring = request.ring & 255;
+    }
     response.header.fence = request.fence;
     response.header.context = request.context;
     uint32_t response_size = sizeof(GpuHeader);
@@ -403,6 +483,15 @@ static void gpu_cursor(HvVirtio *v, const HvVirtqElem *elem) {
         uint32_t resource, hot_x, hot_y, padding2;
     } cursor;
     if (hv_virtq_read(v, elem, 0, &cursor, sizeof cursor) != sizeof cursor || cursor.scanout != 0) return;
+#if HV_WDDM
+    if (uses_3d(gpu)) {
+        if (hv3_egl_bind(gpu->renderer) == 0) {
+            hv3_cursor(gpu->renderer, (const uint8_t *)&cursor, sizeof cursor);
+            hv3_egl_unbind(gpu->renderer);
+        }
+        return;
+    }
+#endif
     if (cursor.header.type == GPU_MOVE_CURSOR) {
         hv_fb_display_move_cursor(gpu->display, cursor.x, cursor.y);
     } else if (cursor.header.type == GPU_UPDATE_CURSOR) {
@@ -418,14 +507,19 @@ static void gpu_cursor(HvVirtio *v, const HvVirtqElem *elem) {
 static void gpu_notify(HvVirtio *v, int queue) {
     HvVirtqElem elem;
     unsigned completed = 0;
-    while (completed < v->q[queue].size) {
+    for (unsigned taken = 0; taken < v->q[queue].size; ++taken) {
         int result = hv_virtq_pop(v, queue, &elem);
         if (!result) break;
-        uint32_t written = result > 0 && queue == 0 ? gpu_control(v, &elem) : 0;
+        int written = result > 0 && queue == 0 ? gpu_control(v, &elem) : 0;
+        if (written < 0) continue; /* fence owns this descriptor until hv3_poll */
         if (result > 0 && queue == 1) gpu_cursor(v, &elem);
         hv_virtq_push(v, queue, &elem, written);
         completed++;
     }
+#if HV_WDDM
+    HvGpu *gpu = v->dev;
+    if (gpu->renderer) publish_stats(gpu);
+#endif
     if (completed) hv_virtio_queue_interrupt(v, queue);
 }
 
@@ -442,7 +536,39 @@ HvVirtio *hv_virtio_gpu_create(HvMachine *m, HvPcie *bus, HvFbDisplay *display) 
     virtio->config[8] = 1; /* num_scanouts */
     gpu->display = display;
     make_edid(gpu->edid);
+#if HV_WDDM
+    const char *enable = getenv("HV_WINDOWS_3D");
+    if (enable && !strcmp(enable, "1")) {
+        gpu->renderer = hv3_start(virtio, display);
+        uint32_t count = gpu->renderer ? gpu->renderer->ncaps : 0;
+        int status = 0, shadow = 0;
+        for (uint32_t i = 0; count <= H3_CAPSETS && i < count; ++i) {
+            uint32_t cap = gpu->renderer->caps[i].id;
+            if (cap == 1 || cap == 2) shadow = 1; /* VirGL shadow presentation context */
+            if (cap == 7) status |= 1; /* Neptune */
+            if (cap == 4) status |= 2; /* Venus */
+        }
+        if (!shadow || !(status & 1)) {
+            /* The 2D and 3D WDDM drivers share a PCI hardware ID. Omitting
+               the device prevents selecting an incompatible installed driver. */
+            hv_virtio_gpu_stop(virtio);
+            __atomic_store_n(&gpu->status, -1, __ATOMIC_RELEASE);
+            return virtio;
+        }
+        /* Match the specific signed viogpu3d INF. The legacy framebuffer
+           keeps its original subsystem ID and remains independently usable. */
+        virtio->pci.config[0x2c] = 0xf4;
+        virtio->pci.config[0x2d] = 0x1a;
+        virtio->pci.config[0x2e] = 0x00;
+        virtio->pci.config[0x2f] = 0x11;
+        hv3_add_shm(virtio);
+        memcpy(virtio->config + 12, &count, sizeof count);
+        virtio->features |= GPU_FEATURE_3D;
+        __atomic_store_n(&gpu->status, status, __ATOMIC_RELEASE);
+    }
+#endif
     if (hv_pcie_attach(bus, &virtio->pci) < 0) {
+        hv_virtio_gpu_stop(virtio);
         free(gpu);
         return NULL;
     }
