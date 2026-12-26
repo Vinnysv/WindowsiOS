@@ -372,6 +372,9 @@ struct WindowsGuestView: View {
             }
             Menu("Windows Shortcuts", systemImage: "square.grid.2x2") {
                 Button("Start Menu", action: WinIOSBridge.shared.sendWindowsKey)
+                Button("File Explorer") {
+                    WinIOSBridge.shared.sendKeyCombo(withModifiers: [0xe3], key: 0x08)
+                }
                 Button("Edge", action: vm.launchGuestEdgeBrowser)
                 Button("Paint", action: vm.launchGuestPaint)
                 Button("Antigravity", action: vm.launchGuestAntigravity)

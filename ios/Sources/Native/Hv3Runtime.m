@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 #import <Foundation/Foundation.h>
 #include "gpu3d.h"
+#include "machine.h"
+#include <sys/resource.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <pthread.h>
@@ -171,6 +173,13 @@ int hv3_runtime_init(Hv3 *g) {
     int rc;
     @autoreleasepool {
         const char *phase = "frameworks";
+        // Each desktop client owns synchronization pipes and shared memory
+        // descriptors. Stay within the process hard limit.
+        struct rlimit files;
+        if (!getrlimit(RLIMIT_NOFILE, &files) && files.rlim_cur < 4096) {
+            files.rlim_cur = MIN(files.rlim_max, (rlim_t)4096);
+            (void)setrlimit(RLIMIT_NOFILE, &files);
+        }
         int initialized = 0;
         stage(1);
         rc = load_renderer(g);
@@ -188,7 +197,7 @@ int hv3_runtime_init(Hv3 *g) {
             g->callbacks.write_context_fence = probe_fence;
             int flags = VIRGL_RENDERER_USE_GLES | VIRGL_RENDERER_THREAD_SYNC |
                 VIRGL_RENDERER_RENDER_SERVER | VIRGL_RENDERER_NEPTUNE |
-                VIRGL_RENDERER_NATIVE_SHARE_TEXTURE;
+                VIRGL_RENDERER_NATIVE_SHARE_TEXTURE | VIRGL_RENDERER_ASYNC_FENCE_CB;
             if (has_vulkan) flags |= VIRGL_RENDERER_VENUS;
             rc = g->api.init(g, flags, &g->callbacks);
             initialized = !rc;
@@ -203,6 +212,7 @@ int hv3_runtime_init(Hv3 *g) {
             cleanup(g, initialized);
         } else {
             g->callbacks.write_context_fence = hv3_context_fence;
+            g->notify_ready = hv_machine_wake;
             g->api.force_ctx_0();
             owner = g;
             stage(has_vulkan ? 6 : 5);

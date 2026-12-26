@@ -119,9 +119,10 @@ void hv_virtio_gpu_poll(HvVirtio *v) {
 #if HV_WDDM
     HvGpu *gpu = v ? v->dev : NULL;
     if (!gpu || !uses_3d(gpu) || !hv3_fences_pending(gpu->renderer)) return;
-    if (hv3_egl_bind(gpu->renderer) != 0) return;
+    int need_egl = !hv3_async_only(gpu->renderer);
+    if (need_egl && hv3_egl_bind(gpu->renderer) != 0) return;
     hv3_poll(gpu->renderer);
-    hv3_egl_unbind(gpu->renderer);
+    if (need_egl) hv3_egl_unbind(gpu->renderer);
     publish_stats(gpu);
 #else
     (void)v;

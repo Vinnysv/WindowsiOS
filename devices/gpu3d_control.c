@@ -100,7 +100,15 @@ int hv3_control(Hv3 *g, const HvVirtqElem *elem) {
         }
         out = large;
     }
-    if (hv3_egl_bind(g) != 0) {
+    /* Proxy submissions do not use a GL context. Keep EGL for legacy
+       global fences, shared resource operations and all VirGL work. */
+    int need_egl = 1;
+    if (g->notify_ready && request.op == 0x0207 &&
+        (!(reply.flags & H3_FENCE) || (reply.flags & H3_RING))) {
+        Hv3Context *context = hv3_context(g, request.ctx);
+        if (context && (context->cap == 7 || context->cap == 4)) need_egl = 0;
+    }
+    if (need_egl && hv3_egl_bind(g) != 0) {
         reply.op = H3_ERR;
         goto done;
     }
@@ -118,7 +126,7 @@ int hv3_control(Hv3 *g, const HvVirtqElem *elem) {
     } else if (reply.op < H3_ERR || reply.op > H3_PARAM) {
         reply.op = H3_ERR;
     }
-    hv3_egl_unbind(g);
+    if (need_egl) hv3_egl_unbind(g);
 done:
     if (cmd != small_cmd) free(cmd);
     if (deferred > 0) {

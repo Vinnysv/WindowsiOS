@@ -48,6 +48,7 @@ typedef struct Hv3 {
     uint32_t scanout_id;
     uint64_t commands,submits,errors;
     uint32_t last_error;
+    void (*notify_ready)(HvMachine *);
 } Hv3;
 #ifdef __cplusplus
 extern "C" {
@@ -88,6 +89,7 @@ void hv3_add_shm(HvVirtio *v);
 int hv3_fences_init(Hv3 *g);
 void hv3_fences_reset(Hv3 *g);
 int hv3_fences_pending(Hv3 *g);
+int hv3_async_only(Hv3 *g);
 void hv3_fences_close(Hv3 *g);
 // 1 deferred, 0 immediate, -1 failed. Deferred completion takes a copy.
 int hv3_defer(Hv3 *g,const HvVirtqElem *elem,const Hv3Header *reply);

@@ -16,7 +16,7 @@ typedef struct Pending {
     uint64_t token;
     uint64_t desc, avail, used;
     uint16_t size, head, nseg;
-    uint8_t ready;
+    uint8_t ready, async;
     Hv3Header reply;
     HvVirtqSeg seg[sizeof(Hv3Header)];
 } Pending;
@@ -45,6 +45,16 @@ int hv3_fences_init(Hv3 *g) {
 int hv3_fences_pending(Hv3 *g) {
     Fences *f = g ? g->fences : NULL;
     return f && f->first;
+}
+
+/* The queue owner alone modifies links. Native D3D and Vulkan rings can
+   complete independently of EGL. Context zero and GL keep normal polling. */
+int hv3_async_only(Hv3 *g) {
+    Fences *f = g ? g->fences : NULL;
+    if (!f || !f->first || !g->notify_ready) return 0;
+    for (Pending *p = f->first; p; p = p->next)
+        if (!p->async) return 0;
+    return 1;
 }
 
 void hv3_fences_reset(Hv3 *g) {
@@ -89,15 +99,18 @@ void hv3_context_fence(void *cookie, uint32_t ctx, uint32_t ring, uint64_t token
     Hv3 *g = cookie;
     Fences *f = g ? g->fences : NULL;
     if (!f || !token) return;
+    int wake = 0;
     pthread_mutex_lock(&f->lock);
     for (Pending *p = f->first; p; p = p->next) {
         if ((p->reply.flags & RING_IDX) && p->token == token &&
             p->reply.ctx == ctx && p->reply.ring == ring) {
+            wake = p->async && !p->ready;
             p->ready = 1;
             break;
         }
     }
     pthread_mutex_unlock(&f->lock);
+    if (wake) g->notify_ready(g->v->m);
 }
 
 void hv3_cancel_context(Hv3 *g, uint32_t ctx) {
@@ -135,9 +148,12 @@ int hv3_defer(Hv3 *g, const HvVirtqElem *elem, const Hv3Header *reply) {
     Pending *p = &f->pending[elem->head];
     if (p->token) return -1;
     const int per_ring = reply->flags & RING_IDX;
+    p->async = 0;
     if (per_ring) {
+        Hv3Context *context = hv3_context(g,reply->ctx);
         if (!g->api.context_create_fence || !reply->ctx ||
-            reply->ring >= RINGS || !hv3_context(g, reply->ctx)) return -1;
+            reply->ring >= RINGS || !context) return -1;
+        p->async = g->notify_ready && (context->cap == 7 || context->cap == 4);
     } else if (!g->api.create_fence) return -1;
 
     p->reply = *reply;
@@ -194,7 +210,7 @@ void hv3_poll(Hv3 *g) {
     Fences *f = g->fences;
     HvVirtio *v = g->v;
     HvVirtq *q = &v->q[0];
-    g->api.poll();
+    if (!hv3_async_only(g)) g->api.poll();
     unsigned completed = 0;
     pthread_mutex_lock(&f->lock);
     Pending *prev = NULL, *p = f->first;

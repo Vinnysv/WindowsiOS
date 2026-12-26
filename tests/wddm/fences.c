@@ -14,6 +14,11 @@ static Hv3 g;
 static HvVirtio v;
 static pthread_t owner;
 static unsigned checks, interrupts, polls;
+static unsigned wakeups;
+static void notify_ready(HvMachine *m) {
+    (void)m;
+    __atomic_fetch_add(&wakeups,1,__ATOMIC_RELAXED);
+}
 static int fail, synchronous, msix;
 static uint32_t last_global, poll_token;
 static uint64_t last_local;
@@ -200,6 +205,8 @@ int main(void) {
     synchronous=0;
 
     msix=1;
+    g.notify_ready=notify_ready;
+    g.contexts[7].cap=7;
     uint64_t tokens[N];
     for (int pass=0;pass<2;pass++) {
         reset();
@@ -210,6 +217,9 @@ int main(void) {
             submit(i,local,0);
             tokens[i]=last_local;
         }
+        CHECK(hv3_async_only(&g));
+        unsigned before=polls;
+        wakeups=0;
         pthread_t worker;
         CHECK(!pthread_create(&worker,NULL,signal_thread,tokens));
         if(pass==0)hv3_fences_reset(&g);
@@ -221,6 +231,7 @@ int main(void) {
             continue;
         }
         CHECK(index_of(USED)==(uint16_t)(base+N) && interrupts==1);
+        CHECK(polls==before && wakeups==N);
         for(unsigned i=0;i<N;i++){
             local.ring=i;
             expect((uint16_t)(base+i),i,local,0);

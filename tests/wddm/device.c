@@ -22,6 +22,8 @@ static int irq, attempts, closed, reset_count, submit_count, unmapped, fail_init
 static uint32_t missing_cap;
 static uint64_t ticket;
 static uint16_t next;
+static int notified;
+static void wake_owner(HvMachine *m) { CHECK(m==&vm); ++notified; }
 
 void *hv_phys_ptr(HvMachine *m, uint64_t pa, uint64_t n) {
     CHECK(m == &vm);
@@ -208,6 +210,14 @@ int main(void) {
     uint64_t submits=0,errors=0;
     hv_virtio_gpu_stats(v,NULL,&submits,&errors);
     CHECK(submits==3 && submit_count==3 && !errors);
+    // Proxy commands and their asynchronous completions do not acquire EGL.
+    active->notify_ready=wake_owner;
+    fail_bind=1;
+    deferred();
+    CHECK(hv3_async_only(active));
+    hv3_context_fence(active,52,7,ticket);
+    CHECK(notified==1 && !irq);
+    hv_virtio_gpu_poll(v);expect(H3_OK,24);
     fail_bind=1;write_bar(0x14,0,1);
     CHECK(hv_virtio_gpu_status(v)==-1 && read_bar(4)==2 && !read_bar(0x200c));
     fail_bind=0;close_device();
