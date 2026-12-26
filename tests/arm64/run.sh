@@ -93,6 +93,7 @@ if [[ ${COMPARE_FROZEN:-0} == 1 && -z "${run[*]}" ]]; then
     done
     python3 tests/arm64/compare.py "$b/bench" "$b/bench109"
     python3 tests/arm64/compare_io.py "$b"
+    python3 tests/arm64/cpu_guard.py "$b"
 else
     run_suite parallel
     HV_REQUIRE_PROFILE=1 run_suite fragment

@@ -11,6 +11,48 @@ static void flow_registers(Emit *e, unsigned bits, int store) {
     }
 }
 
+/* Two short arms that update the same registers by different constants
+   can share an extracted condition. All arithmetic here preserves flags.
+   Reject any external entry into either arm. Keep the original update
+   order, including dependencies between successive destinations. */
+static unsigned flow_select(Emit *e, const uint32_t *body, unsigned n, unsigned i,
+                            const uint8_t *target, uint64_t *edges, unsigned scratch) {
+    uint32_t test = body[i];
+    if ((test & 0x7e000000u) != 0x36000000u || target[i] < i+3) return 0;
+    unsigned t = target[i], skip = t-1, count = skip-i-1, join = t+count;
+    if (count > 4 || join > n || (body[skip] & 0xfc000000u) != B_OP ||
+        !(*edges & (1ull << skip)) || target[skip] != join) return 0;
+    for (uint64_t more = *edges & ~(1ull << i); more; more &= more-1) {
+        unsigned k = target[__builtin_ctzll(more)];
+        if (k > i && k < join) return 0;
+    }
+    int delta[4];
+    unsigned zero = (test >> 24) & 1 ? i+1 : t;
+    unsigned one = zero == t ? i+1 : t;
+    for (unsigned j=0; j<count; j++) {
+        uint32_t a = body[zero+j], b = body[one+j];
+        if ((a & 0x3fc00000u) != 0x11000000u ||
+            ((a ^ b) & 0xbfc003ffu) || (a & 31) == 31 || ((a >> 5) & 31) == 31)
+            return 0;
+        int x = (a >> 10) & 4095, y = (b >> 10) & 4095;
+        delta[j] = ((b >> 30) & 1 ? -y : y) - ((a >> 30) & 1 ? -x : x);
+        unsigned step = abs(delta[j]);
+        if (step & (step-1)) return 0;
+    }
+    unsigned bit = ((test >> 26) & 32) | ((test >> 19) & 31);
+    put(e, UBFM_X(scratch, test & 31, bit, bit));
+    for (unsigned j=0; j<count; j++) {
+        uint32_t a = body[zero+j], r = a & 31;
+        put(e, a);
+        if (delta[j]) {
+            uint32_t op = (a & 0x80000000u) | (delta[j]<0 ? 0x4b000000u : 0x0b000000u);
+            put(e, op | (scratch << 16) | (__builtin_ctz((unsigned)abs(delta[j])) << 10) | r << 5 | r);
+        }
+    }
+    *edges &= ~((1ull << i) | (1ull << skip));
+    return join;
+}
+
 static unsigned flow_region(Emit *e, const uint32_t *code, unsigned max) {
     enum { LIMIT = 48, SCRATCH = (1u << 6) | (1u << 7) | (1u << 15) };
     if (max < 3 || e->n || e->ngrp || e->nogroup != 2 || e->slow_mem ||
@@ -106,6 +148,14 @@ static unsigned flow_region(Emit *e, const uint32_t *code, unsigned max) {
         if (i) label[i] = e->n;
         uint32_t w = body[i];
         if (edges & (1ull << i)) {
+            if (plain && (SCRATCH & ~live)) {
+                unsigned join = flow_select(e, body, n, i, target, &edges, __builtin_ctz(SCRATCH & ~live));
+                if (join) {
+                    while (i < join) e->after[i++] = e->n;
+                    i--;
+                    continue;
+                }
+            }
             if (e->resident) commit_registers(e);
             if (!plain && (w & 0x7c000000u) == 0x34000000u && is_stolen(w & 31)) {
                 put(e, LDR_X(15, 28, slot_of(w & 31)));

@@ -13,11 +13,11 @@ extern const char bench_programs_begin[], bench_programs_finish[];
 enum {
     PAGE = 4096, TEXT_VA = 0x20000, STACK_VA = 0x100000, PA = 0x800000,
     TEXT_FRAME = 4, STACK_FRAME = 64, STACK_PAGES = 16, FRAMES = 32,
-    TRIALS = 5, CHECKSUM = 2321190,
+    TRIALS = 5, CHECKSUM = 2321190, WORKERS = 6,
 };
 static HvMachine m;
 static HvCpu native, cpu;
-static _Alignas(16384) unsigned char ram[(STACK_FRAME + FRAMES) * PAGE];
+static _Alignas(16384) unsigned char ram[(STACK_FRAME + WORKERS * FRAMES) * PAGE];
 static _Alignas(16384) unsigned char reference[STACK_PAGES * PAGE];
 static const char *const names[] = {"contiguous", "separated", "shuffled"};
 
@@ -110,8 +110,79 @@ static int trial(unsigned layout, unsigned phase, double *tn, double *tj) {
     return 0;
 }
 
+#ifndef HV_TEST_QEMU
+/* Shared guest text and page tables. Give each worker a separate shuffled
+   stack and compare the full wall time for a fixed amount of work. */
+#include <pthread.h>
+static HvCpu workers[WORKERS];
+static pthread_barrier_t ready;
+enum { REPEATS = 5 };
+typedef struct {
+    int id, ok;
+    uint64_t sp;
+    double start, finish;
+} Work;
+static void *run_worker(void *arg) {
+    Work *w = arg;
+    HvCpu *c = &workers[w->id];
+    pthread_barrier_wait(&ready);
+    w->start = now_ms();
+    for (int i = 0; i < REPEATS; i++) {
+        c->pc = text_va(win_terrain);
+        if (hv_run(c) != HV_EXIT_HALT || c->pc != m.stop_pc || c->sp != w->sp ||
+            c->esr_el1 || c->x[0] != CHECKSUM) return NULL;
+    }
+    w->finish = now_ms();
+    w->ok = 1;
+    return NULL;
+}
+static int guard(uint64_t *leaf) {
+    for (unsigned id = 0; id < WORKERS; id++) {
+        for (unsigned page = 0; page < STACK_PAGES; page++) {
+            unsigned dst = STACK_FRAME + id * FRAMES + frame(2, page);
+            leaf[STACK_VA / PAGE + id * STACK_PAGES + page] =
+                (PA + dst * PAGE) | 0x443u | (1ull << 54);
+        }
+    }
+    for (int count = 1; count <= WORKERS; count += WORKERS-1) {
+        double times[TRIALS];
+        for (int t = -1; t < TRIALS; t++) {
+            pthread_t threads[WORKERS];
+            Work jobs[WORKERS] = {0};
+            if (pthread_barrier_init(&ready,NULL,count)) return 1;
+            for (int id = 0; id < count; id++) {
+                HvCpu *c = &workers[id];
+                hv_cpu_reset_index(c, &m, id);
+                unsigned off = ((t+1)*816 + id*304) & (PAGE-1);
+                jobs[id].id = id;
+                jobs[id].sp = STACK_VA + (STACK_PAGES*id+10)*PAGE + off;
+                seed_cpu(c, 19, jobs[id].sp);
+                c->el = c->spsel = 0;
+                c->cpacr_el1 = 3u << 20;
+                c->ttbr0_el1 = PA;
+                c->tcr_el1 = 25 | 1u << 23 | 5ull << 32;
+                c->mair_el1 = 0xff;
+                c->sctlr_el1 |= 1;
+            }
+            for (int id = 0; id < count; id++)
+                if (pthread_create(&threads[id],NULL,run_worker,&jobs[id])) abort();
+            double first = 1e30, last = 0;
+            for (int id = 0; id < count; id++) {
+                if (pthread_join(threads[id],NULL) || !jobs[id].ok) return 1;
+                if (first > jobs[id].start) first = jobs[id].start;
+                if (last < jobs[id].finish) last = jobs[id].finish;
+            }
+            pthread_barrier_destroy(&ready);
+            if (t >= 0) times[t] = last - first;
+        }
+        printf("cpu_guard %d %.3f\n",count,median(times));
+    }
+    return 0;
+}
+#endif
+
 int main(void) {
-    if (hv_machine_init(&m, 8 << 20) || hv_machine_add_ram(&m, PA, sizeof ram, ram, 0)) return 1;
+    if (hv_machine_init(&m, 32 << 20) || hv_machine_add_ram(&m, PA, sizeof ram, ram, 0)) return 1;
     m.stop_pc = text_va(win_terrain_end);
     m.stop_pc2 = 0x400; /* stop on synchronous exception from EL0 */
     size_t size = (uintptr_t)bench_programs_finish - (uintptr_t)bench_programs_begin;
@@ -123,6 +194,13 @@ int main(void) {
     for (unsigned p = 0; p * PAGE < size; p++)
         leaf[TEXT_VA / PAGE + p] = (PA + (TEXT_FRAME + p) * PAGE) | 0x4c3u; /* EL0 RX */
 
+#ifndef HV_TEST_QEMU
+    if (getenv("HV_CPU_GUARD")) {
+        int result = guard(leaf);
+        hv_machine_free(&m);
+        return result;
+    }
+#endif
     for (unsigned layout = 0; layout < 3; layout++) {
         for (unsigned p = 0; p < STACK_PAGES; p++)
             leaf[STACK_VA / PAGE + p] = (PA + (STACK_FRAME + frame(layout, p)) * PAGE)

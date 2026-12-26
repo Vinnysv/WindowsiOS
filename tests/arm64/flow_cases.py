@@ -121,5 +121,15 @@ def _frames():
             ]
 
 
+def _select():
+    for insn in ("tbz", "tbnz"):
+        for bit in (0, 7, 32, 63):
+            for value in (0, 1):
+                yield f"select_{insn}_{bit}_{value}", [
+                    f"mov x6,#{value << bit}", "cmp x2,x3", "b 1f", ".p2align 7",
+                    f"1: {insn} x6,#{bit},2f", "add x6,x6,#19", "sub w1,w6,#17",
+                    "b 3f", "2: add x6,x6,#3", "add w1,w6,#15", "3: adc x9,x1,x6",
+                ]
+
 def cases():
-    return [*_integer(), *_diamonds(), *_targets(), *_frames()]
+    return [*_integer(), *_diamonds(), *_targets(), *_frames(), *_select()]
