@@ -74,6 +74,24 @@ static void affine_split_bases(Emit *e, unsigned base, const AffineSpan *span,
     }
 }
 
+/* A unit-stride counted loop can enter at the lane that makes the final
+   comparison land on lane three. Intermediate comparisons are then dead
+   if the body neither consumes nor modifies NZCV. Keep the original last
+   comparison, so every exit and every interrupt sees the exact flags. */
+static int affine_alignable(const uint32_t *body, unsigned n) {
+    if (((body[0] >> 10) & 4095) != 1) return 0;
+    for (unsigned j = 4; j < n; j++) {
+        uint32_t w = body[j];
+        if ((w & 0x7c000000u) == 0x34000000u) continue; /* CBZ/TBZ family */
+        if ((w & 0x1f000000u) == 0x0a000000u && ((w >> 29) & 3) != 3)
+            continue; /* non-flag-setting logical operations */
+        if ((w & 0x3f000000u) == 0x0b000000u ||
+            (w & 0x3f800000u) == 0x11000000u) continue; /* ADD/SUB, S=0 */
+        if (hv_classify(w) != HV_INSN_MEMORY) return 0;
+    }
+    return 1;
+}
+
 /* Both versions use the same backedge, flag, exit and polling rules.
    The split version has one host pointer per cluster, with an extra
    register-indexed form for a solitary scalar load in a cluster. */
@@ -102,16 +120,43 @@ static void affine_body(Emit *e, const uint32_t *body, unsigned n,
         }
     }
     if (live15) put(e, LDR_X(15, 28, HV_CPU_X(15)));
+    unsigned aligned = lanes == 4 && affine_alignable(body, n);
+    uint32_t entry[LANES] = {0}, first_poll = 0;
+    if (aligned) {
+        /* The caller proved 0 <= index < bound. With first lane equal to
+           (index - bound) mod 4 the matching increment must be in lane 3.
+           There is no guest effect before this first interrupt check. */
+        put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 6);
+        first_poll = e->n;
+        put(e, 0x35000006u);
+        unsigned r = index, rem = (body[1] >> 10) & 3;
+        if (rem) {
+            put_add_imm(e, 6, index, -(int)rem);
+            r = 6;
+        }
+        put(e, 0x37080000u | 3u << 5 | r); /* tbnz #1, high */
+        entry[1] = e->n;
+        put(e, 0x37000000u | r);
+        entry[0] = e->n;
+        put(e, B_OP);
+        entry[3] = e->n;
+        put(e, 0x37000000u | r);
+        entry[2] = e->n;
+        put(e, B_OP);
+    }
     uint32_t header = e->n;
     put(e, 0xb9400000u | (HV_CPU_EXIT_REQ / 4) << 10 | 28 << 5 | 6);
     uint32_t poll = e->n;
     put(e, 0x35000006u); /* cbnz w6, suspend */
     for (unsigned lane = 0; lane < lanes; lane++) {
         uint32_t sites[AFFINE_LIMIT];
+        if (aligned) link_here(e, entry[lane], 0);
         put(e, body[0]);
-        put(e, body[1]);
-        exits[lane] = e->n;
-        put(e, body[2]);
+        if (!aligned || lane == lanes - 1) {
+            put(e, body[1]);
+            exits[lane] = e->n;
+            put(e, body[2]);
+        }
         put(e, body[3]);
         if (!groups) put(e, ADD_LSL(6, 7, index, scale));
         unsigned current = 0;
@@ -142,13 +187,14 @@ static void affine_body(Emit *e, const uint32_t *body, unsigned n,
     }
     put(e, B_OP);
     plink(e, e->n - 1, 0, header, 0);
-    for (unsigned k = 0; k < lanes; k++) link_here(e, exits[k], 0);
+    for (unsigned k = aligned ? lanes - 1 : 0; k < lanes; k++) link_here(e, exits[k], 0);
     if (live15) put(e, STR_X(15, 28, HV_CPU_X(15)));
     if (groups) unspill(e, regs, groups - 1);
     e->cur_pc = e->block_va + 8;
     put_branch_exit(e, e->cur_pc + (uint64_t)sext(body[2] >> 5, 19) * 4, 1);
     e->cur_pc = e->block_va;
     cold_on(e);
+    if (aligned) link_here(e, first_poll, 0);
     link_here(e, poll, 0);
     if (live15) put(e, STR_X(15, 28, HV_CPU_X(15)));
     if (groups) unspill(e, regs, groups - 1);

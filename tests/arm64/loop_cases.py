@@ -46,6 +46,12 @@ def _wide(n, src, dst, sign):
 
 def cases():
     result = []
+    # Resume at every entry lane, with nonzero index and live flags at exit.
+    for trips in (7, 8, 9, 10, 22):
+        for start in range(1, 5):
+            words = _affine(trips, 1120, start % 3, keep_address=True)
+            words[words.index("mov x12, #0")] = f"mov x12, #{start}"
+            result.append((f"resume_{trips}_{start}", words))
     for i, trips in enumerate((0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 15, 16, 17, 31)):
         result.append((f"affine{i:02d}", _affine(trips, 3456 if i % 2 else 1440, 1 + i % 2)))
     result.extend([
