@@ -50,6 +50,7 @@ typedef void (^WinIOSStateCallback)(void);
 - (void)bindExternalMetalLayer:(CAMetalLayer *)layer;
 - (void)unbindExternalMetalLayerIfCurrent:(CAMetalLayer *)layer;
 - (void)refreshFrameLimit;
+- (void)sendMouseX:(int32_t)x y:(int32_t)y buttons:(uint8_t)buttons wheel:(int8_t)wheel NS_SWIFT_NAME(sendMouse(dx:dy:buttons:wheel:));
 
 - (void)updateScreenSize:(CGSize)size scale:(CGFloat)scale;
 - (void)updateHingeStatus:(NSInteger)status angleDegrees:(double)angleDegrees;

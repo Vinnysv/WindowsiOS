@@ -129,7 +129,7 @@ static void expect(uint32_t result,uint32_t length) {
     CHECK(data_at(RESPONSE)==result);
     CHECK(read_bar(0x1000)==1 && !irq);
 }
-static void check_edid(unsigned target) {
+static void check_mode(unsigned target,unsigned width,unsigned height) {
     enqueue((Hv3Header){.op=0x10a},(uint32_t[]){0,0},2);
     expect(0x1104,1056);
     CHECK(data_at(RESPONSE+24)==128);
@@ -139,8 +139,24 @@ static void check_edid(unsigned target) {
     CHECK(!(sum&255));
     unsigned w=d[2]+((d[4]>>4)<<8), h=d[5]+((d[7]>>4)<<8);
     unsigned total=(w+d[3]+((d[4]&15)<<8))*(h+d[6]+((d[7]&15)<<8));
-    CHECK(w==1280 && h==960 && total>0);
+    CHECK(w==width && h==height && total>0);
     CHECK(((d[0]+256*d[1])*10000u+total/2)/total==target);
+}
+static void check_edid(unsigned target) { check_mode(target,1280,960); }
+static void swap_screen(unsigned w,unsigned h,unsigned hz) {
+    unsigned prev=v->config_gen;
+    hv_virtio_gpu_set_output(w,h);
+    hv_virtio_gpu_poll(v);
+    CHECK(irq && v->config_gen==(uint8_t)(prev+1));
+    CHECK(read_bar(0x1000)==2 && !irq && read_bar(0x2000)==1);
+    write_bar(0x2004,1,4);
+    CHECK(!read_bar(0x2000));
+    hv_virtio_gpu_poll(v);
+    CHECK(!irq && v->config_gen==(uint8_t)(prev+1));
+    if (!w) {w=1280;h=960;}
+    check_mode(hz,w,h);
+    enqueue((Hv3Header){.op=0x100},NULL,0);expect(0x1101,408);
+    CHECK(data_at(RESPONSE+32)==w && data_at(RESPONSE+36)==h);
 }
 static void create_neptune(void) {
     uint32_t args[18]={4,7,0x74736574};
@@ -188,6 +204,10 @@ int main(void) {
     CHECK(hv_gpu_contains(&vm,aperture));
     negotiate(27);
     check_edid(120);
+    swap_screen(1920,1080,60);
+    swap_screen(2560,1440,60);
+    swap_screen(3840,2160,60);
+    swap_screen(0,0,120);
     enqueue((Hv3Header){.op=0x100},NULL,0);expect(0x1101,408);
     enqueue((Hv3Header){.op=0x108},(uint32_t[]){3,0},2);expect(H3_INFO,40);
     CHECK(data_at(RESPONSE+24)==7 && data_at(RESPONSE+32)==60);

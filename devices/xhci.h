@@ -10,9 +10,10 @@
    - Port 1: USB HID Boot Keyboard
    - Port 2: USB HID Absolute Tablet (0..32767 X/Y, L/R/M buttons, scroll wheel)
    - Port 3: USB HID Gamepad, connected when the host has a controller
+   - Port 4: USB HID relative mouse, five buttons and wheel
    Zero guest drivers required in EDK2 UEFI or Windows 11 ARM64. */
 #define HV_XHCI_SLOTS 8
-#define HV_XHCI_PORTS 3
+#define HV_XHCI_PORTS 4
 #define HV_XHCI_INTRS 4
 #define HV_XHCI_EPS 32 /* device context index 1..31 */
 #define HV_XHCI_REPORTS 256
@@ -63,6 +64,7 @@ typedef struct HvXhci {
     int kbd_slot;
     int tab_slot;
     int gamepad_slot;
+    int mouse_slot;
 
     pthread_mutex_t mu;
     /* Port 1 keyboard reports (8 bytes each) */
@@ -73,6 +75,10 @@ typedef struct HvXhci {
     uint8_t tab_reports[HV_XHCI_REPORTS][6];
     uint32_t thead, ttail;
     uint8_t tab_state[6];
+    uint8_t mouse_reports[HV_XHCI_REPORTS][6], mouse_buttons;
+    _Atomic uint32_t mhead, mtail;
+    uint64_t key_time[HV_XHCI_REPORTS], mouse_time[HV_XHCI_REPORTS];
+    uint64_t hid_samples, hid_delay_us, hid_over_8ms, mouse_delivered;
     uint8_t gamepad_reports[HV_XHCI_REPORTS][HV_GAMEPAD_REPORT_SIZE];
     uint8_t gamepad_state[HV_GAMEPAD_REPORT_SIZE];
     uint32_t gamepad_head, gamepad_tail;
@@ -90,6 +96,7 @@ void hv_xhci_key(HvXhci *x, uint8_t usage, int down);
 void hv_xhci_key_linux(HvXhci *x, uint16_t code, int down);
 /* Any thread: USB HID Absolute Tablet event (x, y in 0..32767; buttons bit0=L, bit1=R, bit2=M; wheel -127..127). */
 void hv_xhci_tablet(HvXhci *x, int abs_x, int abs_y, uint8_t buttons, int8_t wheel);
+void hv_xhci_mouse(HvXhci *x, int dx, int dy, uint8_t buttons, int8_t wheel);
 /* Any thread: update the gamepad, or unplug it by passing NULL. */
 void hv_xhci_gamepad(HvXhci *x, const HvGamepadState *state);
 /* CPU thread: handle hotplug and hand waiting input reports to the guest. */

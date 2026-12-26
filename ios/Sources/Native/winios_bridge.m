@@ -3,6 +3,7 @@
 #include "gpu_stats.h"
 #include "gpu3d.h"
 #include "gpu3d_display.h"
+#include "virtio_gpu.h"
 
 #include "hvsparse.h"
 #include "share.h"
@@ -26,6 +27,7 @@
 
 static WinIOSBridge *s_shared_bridge = nil;
 static _Atomic int high_refresh_3d;
+static _Atomic uint32_t active_output_size;
 
 @interface WinIOSBridge () {
     BOOL _vmRunning;
@@ -91,7 +93,8 @@ static unsigned display_frame_limit(NSProcessInfoThermalState state, BOOL lowPow
         case NSProcessInfoThermalStateNominal:
             if (lowPowerMode || cooler) return 30;
             if (!faster) return 45;
-            return atomic_load_explicit(&high_refresh_3d, memory_order_relaxed) ? 120 : 60;
+            return atomic_load_explicit(&high_refresh_3d, memory_order_relaxed) &&
+                   !atomic_load_explicit(&active_output_size, memory_order_relaxed) ? 120 : 60;
         case NSProcessInfoThermalStateFair: return lowPowerMode || cooler ? 30 : faster ? 45 : 35;
         case NSProcessInfoThermalStateSerious: return 30;
         case NSProcessInfoThermalStateCritical: return 15;
@@ -439,6 +442,13 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 }
 
 - (void)applyDisplayLayer {
+    CGSize size = _externalLayer && self.usesExternalDisplay ? _externalLayer.drawableSize : CGSizeZero;
+    unsigned w = (unsigned)size.width, h = (unsigned)size.height;
+    uint32_t mode = (w<<16) | h;
+    if (atomic_exchange(&active_output_size,mode)!=mode) {
+        hv_virtio_gpu_set_output(w,h);
+        [self onPowerStateChanged:nil];
+    }
     if (_vmRunning && !_displaySuspended) {
         hv_winvm_set_display_layer((__bridge void *)[self activeDisplayLayer]);
     }
@@ -734,6 +744,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
 
     int kbdReady = 0, tabReady = 0;
     uint64_t usbDelivered = 0;
+    uint64_t inputTimes[4]={0};
+    if (running) hv_winvm_input_times(inputTimes);
     uint64_t jitUsedBytes = 0, jitCapBytes = 0, jitFullFlushes = 0, wfiTicks = 0;
     uint64_t bankRotations = 0, bankRetained = 0;
     uint64_t profile[HV_PROF_COUNT] = {0};
@@ -768,6 +780,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     NSProcessInfo *process = [NSProcessInfo processInfo];
     NSProcessInfoThermalState thermalState = process.thermalState;
     BOOL lowPowerMode = process.lowPowerModeEnabled;
+    uint32_t screenMode = atomic_load(&active_output_size);
     task_vm_info_data_t memory = {0};
     mach_msg_type_number_t memoryCount = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&memory, &memoryCount) != KERN_SUCCESS)
@@ -829,6 +842,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"low_power_mode: %d\n"
         @"display_limit_hz: %u\n"
         @"fixed_60: %d\n"
+        @"external_width: %u\n"
+        @"external_height: %u\n"
         @"fb_size: %ux%u\n"
         @"frames_presented: %llu\n"
         @"gpu_upload_bytes: %llu\n"
@@ -856,6 +871,10 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"wddm_errors: %llu\n"
         @"wddm_last_error: %u\n"
         @"usb_touch_reports: %llu\n"
+        @"usb_mouse_reports: %llu\n"
+        @"usb_timed_reports: %llu\n"
+        @"usb_delay_us: %llu\n"
+        @"usb_late_reports: %llu\n"
         @"usb_kbd_ready: %d\n"
         @"usb_tab_ready: %d\n"
         @"usb_delivered: %llu\n"
@@ -911,6 +930,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         lowPowerMode,
         display_frame_limit(thermalState, lowPowerMode),
         [NSUserDefaults.standardUserDefaults boolForKey:@"windows.fixed60"],
+        screenMode >> 16, screenMode & 0xffffu,
         w, h,
         frames,
         displayStats.upload_bytes,
@@ -938,6 +958,7 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         wddmErrors,
         running ? hv_winvm_wddm_error() : 0,
         running ? hv_winvm_touch_reports() : 0,
+        inputTimes[0],inputTimes[1],inputTimes[2],inputTimes[3],
         kbdReady,
         tabReady,
         usbDelivered,
@@ -1058,6 +1079,10 @@ static float stick_scale(float x, float y, float deadZone) {
         }
     }
     hv_winvm_gamepad(&state);
+}
+
+- (void)sendMouseX:(int32_t)x y:(int32_t)y buttons:(uint8_t)buttons wheel:(int8_t)wheel {
+    if (_vmRunning) hv_winvm_mouse(x,y,buttons,wheel);
 }
 
 - (void)sendTabletNormalizedX:(double)x y:(double)y buttons:(uint8_t)buttons wheel:(int8_t)wheel {

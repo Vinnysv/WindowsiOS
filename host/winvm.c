@@ -510,6 +510,19 @@ void hv_winvm_key_linux(uint16_t code, int down) {
     if (board.usb) hv_xhci_key_linux(board.usb, code, down);
 }
 
+void hv_winvm_mouse(int dx,int dy,uint8_t buttons,int8_t wheel) {
+    if (board.usb) hv_xhci_mouse(board.usb,dx,dy,buttons,wheel);
+}
+
+void hv_winvm_input_times(uint64_t stats[4]) {
+    HvXhci *x=board.usb;
+    if (!x) return;
+    pthread_mutex_lock(&x->mu);
+    stats[0]=x->mouse_delivered;stats[1]=x->hid_samples;
+    stats[2]=x->hid_delay_us;stats[3]=x->hid_over_8ms;
+    pthread_mutex_unlock(&x->mu);
+}
+
 void hv_winvm_tablet(double x_norm, double y_norm, uint8_t buttons, int8_t wheel) {
     if (!board.usb) return;
     if (x_norm < 0.0) x_norm = 0.0;

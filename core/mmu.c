@@ -964,12 +964,7 @@ void hv_ijc_fill(HvCpu *cpu, HvBlock *b) {
     int kernel = b->flags & HV_BLOCK_EL1;
     unsigned table = b->flags & (HV_IJC_TABLES-1);
     uint64_t *t = pcs->ijc_by_flags[table];
-    if (!t) {
-        t = calloc(1, HV_IJC_TABLE_BYTES);
-        if (!t) return; /* uncacheable, keep dispatching the block */
-        pcs->ijc_by_flags[table] = t;
-        cpu->ijc_tab[table] = (uint64_t)(uintptr_t)t;
-    }
+    if (!t) return; /* only the full dispatcher can allocate missing tables */
     uint64_t tag = b->va ^ cpu->ijc_salt[kernel];
     uint64_t *ent = t + (size_t)hv_ijc_index(tag) * 2;
     if (ent[0] != tag && ent[0]) ent[2] = ent[0], ent[3] = ent[1]; /* way 0's goes to way 1 (over this one's, if there) */
@@ -1050,6 +1045,9 @@ void *hv_ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
 static void *ijc_resolve(HvCpu *cpu, uint64_t va, uint32_t flags) {
     HvMachine *m = cpu->m;
     HvPerCpu *pcs = cpu->pc_state;
+    /* The assembly miss path keeps the guest SIMD registers live. Never
+       allocate from here, even when another CPU compiled this target. */
+    if (!pcs->ijc_by_flags[flags & (HV_IJC_TABLES-1)]) return NULL;
     int kernel = flags & HV_BLOCK_EL1;
 #define FAIL(k) do { if (m->stats_interval) m->stats.light_fail[k]++; return 0; } while (0)
     if (!m->chain || va == m->stop_pc || va == m->stop_pc2 || (int)((va >> 55) & 1) != kernel || (va & 3)) FAIL(0);

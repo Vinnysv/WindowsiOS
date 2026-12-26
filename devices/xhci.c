@@ -47,6 +47,7 @@ enum { CC_SUCCESS = 1, CC_TRB_ERROR = 5, CC_STALL = 6, CC_SLOTS_FULL = 9, CC_SHO
 
 #define HID_DCI_IN 3 /* endpoint 1 IN */
 #define GAMEPAD_PORT 3
+#define MOUSE_PORT 4
 
 /* ---- Port 1: USB HID 1.11 Boot Keyboard ---- */
 
@@ -152,6 +153,23 @@ static const uint8_t gamepad_config_desc[34] = {
     7, 5, 0x81, 3, 16, 0, 4,                                       /* EP1 IN, maximum 16 bytes, 4 ms */
 };
 
+/* A separate relative HID mouse lets desktop applications and games use
+   ordinary mouse deltas. The screen continues to use the absolute tablet. */
+static const uint8_t mouse_report_desc[] = {
+    5,1,9,2,0xa1,1,9,1,0xa1,0,
+    5,9,0x19,1,0x29,5,0x15,0,0x25,1,0x75,1,0x95,5,0x81,2,
+    0x75,3,0x95,1,0x81,1,
+    5,1,9,0x30,9,0x31,0x16,1,0x80,0x26,0xff,0x7f,0x75,16,0x95,2,0x81,6,
+    9,0x38,0x15,0x81,0x25,0x7f,0x75,8,0x95,1,0x81,6,0xc0,0xc0
+};
+static const uint8_t mouse_device_desc[18] = {
+    18,1,0,2,0,0,0,64,0x27,0x06,0x04,0x00,0,1,1,8,9,1
+};
+static const uint8_t mouse_config_desc[34] = {
+    9,2,34,0,1,1,0,0xa0,50, 9,4,0,0,1,3,0,0,0,
+    9,0x21,0x11,1,0,1,0x22,sizeof mouse_report_desc,0, 7,5,0x81,3,8,0,1
+};
+
 static const char *const strings[] = {
     NULL,
     "WindowsiOS",
@@ -161,6 +179,8 @@ static const char *const strings[] = {
     "TAB01",
     "Windows iOS Gamepad",
     "PAD01",
+    "Windows iOS Relative Mouse",
+    "MOUSE01",
 };
 
 static int xlog(void) {
@@ -296,6 +316,7 @@ static void set_ep_state(HvXhci *x, int slot, int dci, uint32_t state) {
 
 static int control(HvXhci *x, HvXhciSlot *sl, const uint8_t setup[8], uint8_t *out, int max) {
     int is_tab = sl->port == 2;
+    int is_mouse = sl->port == MOUSE_PORT;
     int is_gamepad = sl->port == GAMEPAD_PORT;
     uint8_t type = setup[0], req = setup[1];
     uint16_t value = (uint16_t)(setup[2] | setup[3] << 8);
@@ -308,6 +329,9 @@ static int control(HvXhci *x, HvXhciSlot *sl, const uint8_t setup[8], uint8_t *o
     const uint8_t *dev_d = is_gamepad ? gamepad_device_desc : is_tab ? tab_device_desc : kbd_device_desc;
     const uint8_t *cfg_d = is_gamepad ? gamepad_config_desc : is_tab ? tab_config_desc : kbd_config_desc;
     const uint8_t *rep_d = is_gamepad ? gamepad_report_desc : is_tab ? tab_report_desc : kbd_report_desc;
+    if (is_mouse) {
+        dev_d=mouse_device_desc;cfg_d=mouse_config_desc;rep_d=mouse_report_desc;
+    }
     int rep_d_len = cfg_d[25] | cfg_d[26] << 8;
 
     if (type == 0x80 && req == 6) { /* GET_DESCRIPTOR (device) */
@@ -348,6 +372,10 @@ static int control(HvXhci *x, HvXhciSlot *sl, const uint8_t setup[8], uint8_t *o
             memcpy(tmp, x->gamepad_state, sizeof x->gamepad_state);
             pthread_mutex_unlock(&x->mu);
             src = tmp, len = sizeof x->gamepad_state;
+        } else if (is_mouse) {
+            memset(tmp,0,6);
+            tmp[0]=x->mouse_buttons;
+            src=tmp;len=6;
         } else if (is_tab) src = x->tab_state, len = 6;
         else src = x->state, len = 8;
     } else if (type == 0xa1 && req == 2) { /* GET_IDLE */
@@ -507,6 +535,19 @@ static int deliver_hid_in(HvXhci *x, int slot, const uint8_t *report, uint32_t r
     return 0;
 }
 
+static uint64_t report_us(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC,&t);
+    return (uint64_t)t.tv_sec*1000000+t.tv_nsec/1000;
+}
+static void report_latency(HvXhci *x,uint64_t when) {
+    uint64_t now=report_us();
+    if (!when || now<when) return;
+    ++x->hid_samples;
+    x->hid_delay_us+=now-when;
+    x->hid_over_8ms+=now-when>8333;
+}
+
 static void run_ep_in(HvXhci *x) {
     pthread_mutex_lock(&x->mu);
     atomic_store_explicit(&x->gamepad_pending, 0, memory_order_relaxed);
@@ -529,6 +570,7 @@ static void run_ep_in(HvXhci *x) {
         while (x->rhead != x->rtail) {
             const uint8_t *rep = x->reports[x->rhead % HV_XHCI_REPORTS];
             if (!deliver_hid_in(x, slot, rep, 8)) break;
+            report_latency(x,x->key_time[x->rhead%HV_XHCI_REPORTS]);
             x->rhead++;
             x->delivered++;
             if (xlog() && x->delivered <= 24)
@@ -546,6 +588,16 @@ static void run_ep_in(HvXhci *x) {
             x->tablet_delivered++;
             if (xlog() && x->delivered <= 24)
                 fprintf(stderr, "xhci: delivered tab report #%llu (btn=%02x)\n", (unsigned long long)x->delivered, rep[0]);
+        }
+    }
+    if (x->mouse_slot && x->slots[x->mouse_slot].ep_running[HID_DCI_IN]) {
+        while (x->mhead!=x->mtail) {
+            unsigned idx=x->mhead%HV_XHCI_REPORTS;
+            if (!deliver_hid_in(x,x->mouse_slot,x->mouse_reports[idx],6)) break;
+            report_latency(x,x->mouse_time[idx]);
+            x->mhead++;
+            x->mouse_delivered++;
+            x->delivered++;
         }
     }
     int slot = x->gamepad_slot;
@@ -596,6 +648,7 @@ static int address_device(HvXhci *x, int slot, uint64_t input, int bsr) {
     if (port == 1) x->kbd_slot = slot;
     else if (port == 2) x->tab_slot = slot;
     else if (port == GAMEPAD_PORT) x->gamepad_slot = slot;
+    else if (port == MOUSE_PORT) x->mouse_slot = slot;
     init_ring_from_ctx(x, slot, 1);
     return CC_SUCCESS;
 }
@@ -666,6 +719,7 @@ static void run_commands(HvXhci *x) {
                 if (slot == x->kbd_slot) x->kbd_slot = 0;
                 if (slot == x->tab_slot) x->tab_slot = 0;
                 if (slot == x->gamepad_slot) x->gamepad_slot = 0;
+                if (slot == x->mouse_slot) x->mouse_slot = 0;
                 memset(&x->slots[slot], 0, sizeof x->slots[slot]);
             }
             break;
@@ -794,6 +848,9 @@ static void reset(HvXhci *x) {
     x->kbd_slot = 0;
     x->tab_slot = 0;
     x->gamepad_slot = 0;
+    x->mouse_slot = 0;
+    x->mhead = x->mtail = 0;
+    x->mouse_buttons = 0;
     pthread_mutex_lock(&x->mu);
     ports_connect_init(x);
     x->gamepad_head = x->gamepad_tail = 0;
@@ -986,8 +1043,28 @@ void hv_xhci_key(HvXhci *x, uint8_t usage, int down) {
             s[7] = 0;
         }
     }
-    if (x->rtail - x->rhead < HV_XHCI_REPORTS)
+    if (x->rtail - x->rhead < HV_XHCI_REPORTS) {
+        x->key_time[x->rtail%HV_XHCI_REPORTS]=report_us();
         memcpy(x->reports[x->rtail++ % HV_XHCI_REPORTS], s, 8);
+    }
+    pthread_mutex_unlock(&x->mu);
+    hv_machine_wake(x->m);
+}
+
+void hv_xhci_mouse(HvXhci *x,int dx,int dy,uint8_t buttons,int8_t wheel) {
+    if (!x) return;
+    int16_t ax=dx>32767 ? 32767 : dx< -32767 ? -32767 : dx;
+    int16_t ay=dy>32767 ? 32767 : dy< -32767 ? -32767 : dy;
+    pthread_mutex_lock(&x->mu);
+    unsigned idx=x->mtail%HV_XHCI_REPORTS;
+    // Keep the most recent button state even when the guest stalls.
+    if (x->mtail-x->mhead==HV_XHCI_REPORTS) idx=(x->mtail-1)%HV_XHCI_REPORTS;
+    else x->mtail++;
+    uint8_t *r=x->mouse_reports[idx];
+    x->mouse_time[idx]=report_us();
+    r[0]=x->mouse_buttons=buttons&31;
+    memcpy(r+1,&ax,2);memcpy(r+3,&ay,2);
+    r[5]=wheel==-128 ? (uint8_t)-127 : (uint8_t)wheel;
     pthread_mutex_unlock(&x->mu);
     hv_machine_wake(x->m);
 }
@@ -1085,7 +1162,7 @@ void hv_xhci_key_linux(HvXhci *x, uint16_t code, int down) {
 }
 
 void hv_xhci_poll(HvXhci *x) {
-    if (!x || (x->rhead == x->rtail && x->thead == x->ttail &&
+    if (!x || (x->rhead == x->rtail && x->thead == x->ttail && x->mhead == x->mtail &&
                !atomic_load_explicit(&x->gamepad_pending, memory_order_relaxed))) return;
     run_ep_in(x);
 }

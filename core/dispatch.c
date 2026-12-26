@@ -1282,6 +1282,15 @@ static int run_loop(HvCpu *cpu, int one) {
                 }
                 m->stats.fill_kind[kind]++;
             }
+            unsigned table = b->flags & (HV_IJC_TABLES-1);
+            if (!cpu->pc_state->ijc_by_flags[table]) {
+                /* All guest registers are saved in the full dispatcher. */
+                uint64_t *new_table = calloc(1, HV_IJC_TABLE_BYTES);
+                if (new_table) {
+                    cpu->pc_state->ijc_by_flags[table] = new_table;
+                    cpu->ijc_tab[table] = (uint64_t)(uintptr_t)new_table;
+                }
+            }
             if (hv_ijc_fill_checked(cpu, b) && m->stats_interval) m->stats.ijc_fills++;
         }
         /* The block before left through a chainable direct branch to this one: link them. */

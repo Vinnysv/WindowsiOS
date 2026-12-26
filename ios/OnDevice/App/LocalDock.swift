@@ -18,6 +18,8 @@ final class LocalDock: ObservableObject {
     private var pressed = Set<UInt8>()
     private var buttons: UInt8 = 0
     private var wheel: Float = 0
+    private var residualX: Float = 0
+    private var residualY: Float = 0
     private var generation = 0
 
     var summary: String {
@@ -67,11 +69,14 @@ final class LocalDock: ObservableObject {
             guard dx.isFinite, dy.isFinite else { return }
             Task { @MainActor [weak self] in
                 guard let self, self.valid(token) else { return }
-                let p = PointerController.shared
-                let w = max(1, Double(WinIOSBridge.shared.framebufferWidth))
-                let h = max(1, Double(WinIOSBridge.shared.framebufferHeight))
-                guard w > 1, h > 1 else { return }
-                p.moveAbsolute(x:p.cursorX + Double(dx)/w, y:p.cursorY - Double(dy)/h)
+                self.residualX += min(32766,max(-32766,dx))
+                self.residualY -= min(32766,max(-32766,dy))
+                let x = Int32(self.residualX), y = Int32(self.residualY)
+                self.residualX -= Float(x)
+                self.residualY -= Float(y)
+                if x != 0 || y != 0 {
+                    WinIOSBridge.shared.sendMouse(dx:x,dy:y,buttons:self.buttons,wheel:0)
+                }
             }
         }
         func bind(_ button: GCControllerButtonInput?, _ bit: UInt8) {
@@ -79,13 +84,17 @@ final class LocalDock: ObservableObject {
                 Task { @MainActor [weak self] in
                     guard let self, self.valid(token) else { return }
                     if down { self.buttons |= bit } else { self.buttons &= ~bit }
-                    PointerController.shared.setHeldButton(bit, down:down)
+                    WinIOSBridge.shared.sendMouse(dx:0,dy:0,buttons:self.buttons,wheel:0)
                 }
             }
         }
         bind(mouse?.leftButton, 1)
         bind(mouse?.rightButton, 2)
         bind(mouse?.middleButton, 4)
+        if let other = mouse?.auxiliaryButtons {
+            if other.count > 0 { bind(other[0],8) }
+            if other.count > 1 { bind(other[1],16) }
+        }
         mouse?.scroll.valueChangedHandler = { [weak self] _, _, dy in
             guard dy.isFinite else { return }
             Task { @MainActor [weak self] in
@@ -93,7 +102,9 @@ final class LocalDock: ObservableObject {
                 self.wheel += max(-8, min(8, dy))
                 let steps = Int8(self.wheel.rounded(.towardZero))
                 self.wheel -= Float(steps)
-                PointerController.shared.scroll(steps:steps)
+                if steps != 0 {
+                    WinIOSBridge.shared.sendMouse(dx:0,dy:0,buttons:self.buttons,wheel:steps)
+                }
             }
         }
     }
@@ -105,13 +116,16 @@ final class LocalDock: ObservableObject {
         mouse?.leftButton.pressedChangedHandler = nil
         mouse?.rightButton?.pressedChangedHandler = nil
         mouse?.middleButton?.pressedChangedHandler = nil
+        mouse?.auxiliaryButtons?.prefix(2).forEach { $0.pressedChangedHandler = nil }
         mouse?.scroll.valueChangedHandler = nil
         mouse = nil
         keyboard = nil
         for code in pressed { WinIOSBridge.shared.sendKeyHid(code, down:false) }
         pressed.removeAll()
-        if buttons != 0 { PointerController.shared.setHeldButton(buttons, down:false) }
+        if buttons != 0 { WinIOSBridge.shared.sendMouse(dx:0,dy:0,buttons:0,wheel:0) }
         buttons = 0
+        residualX = 0
+        residualY = 0
         wheel = 0
         hasMouse = false
         hasKeyboard = false

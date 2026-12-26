@@ -8,8 +8,8 @@
 #include "machine.h"
 #include "pcie.h"
 
-#define HV_DISPLAY_MAX_WIDTH 2752u
-#define HV_DISPLAY_MAX_HEIGHT 2064u
+#define HV_DISPLAY_MAX_WIDTH 3840u
+#define HV_DISPLAY_MAX_HEIGHT 2160u
 #define HV_DISPLAY_CURSOR_SIZE 64u
 
 /* Linear framebuffer display supporting QEMU `ramfb` (etc/ramfb in fw_cfg, used by

@@ -37,6 +37,8 @@ private final class ExternalWindowsCanvas: UIView {
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
         metalLayer.contentsGravity = .resizeAspect
+        NotificationCenter.default.addObserver(self, selector: #selector(screenModeChanged),
+                                               name: UIScreen.modeDidChangeNotification, object: nil)
     }
 
     required init?(coder: NSCoder) { nil }
@@ -56,11 +58,23 @@ private final class ExternalWindowsCanvas: UIView {
         resizeDrawable()
     }
 
+    @objc private func screenModeChanged(_ note: Notification) {
+        guard let changed = note.object as? UIScreen, changed === window?.windowScene?.screen else { return }
+        resizeDrawable()
+    }
+
     private func resizeDrawable() {
         guard let display = window?.windowScene?.screen, !bounds.isEmpty else { return }
-        let scale = min(display.scale, 1920 / max(bounds.width, bounds.height))
-        metalLayer.contentsScale = scale
-        metalLayer.drawableSize = CGSize(width: max(1, bounds.width * scale), height: max(1, bounds.height * scale))
+        let mode = display.currentMode?.size ?? display.nativeBounds.size
+        guard mode.width > 0, mode.height > 0 else { return }
+        let factor = min(1, 3840 / mode.width, 2160 / mode.height)
+        let pixels = CGSize(width: floor(mode.width * factor / 2) * 2,
+                            height: floor(mode.height * factor / 2) * 2)
+        guard pixels.width >= 640, pixels.height >= 480 else { return }
+        metalLayer.contentsScale = pixels.width / bounds.width
+        guard pixels != metalLayer.drawableSize else { return }
+        metalLayer.drawableSize = pixels
+        WinIOSBridge.shared.bindExternalMetalLayer(metalLayer)
     }
 }
 

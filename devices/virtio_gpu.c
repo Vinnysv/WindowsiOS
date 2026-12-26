@@ -72,6 +72,8 @@ typedef struct HvGpu {
     uint32_t scanout_id;
     GpuRect scanout;
     uint8_t edid[128];
+    uint32_t mode;
+    unsigned preferred_hz;
 #if HV_WDDM
     Hv3 *renderer;
 #endif
@@ -115,9 +117,37 @@ static int uses_3d(const HvGpu *gpu) {
 }
 #endif
 
+// One connector. The UIKit thread publishes only a size. Device changes
+// and the configuration IRQ run on the queue owner with dev_mu held.
+static uint32_t desired_mode;
+void hv_virtio_gpu_set_output(unsigned width,unsigned height) {
+    uint32_t mode=0;
+    if (width>=640 && height>=480 && width<=HV_DISPLAY_MAX_WIDTH && height<=HV_DISPLAY_MAX_HEIGHT)
+        mode=(width<<16)|height;
+    __atomic_store_n(&desired_mode,mode,__ATOMIC_RELEASE);
+}
+static void make_edid(uint8_t edid[128], unsigned hz, uint32_t mode);
+
+static void clear_display_event(HvVirtio *v,uint32_t off,uint64_t val,unsigned size) {
+    if (off==4 && size && (val & 1u)) v->config[0]&=~1u;
+}
+
 void hv_virtio_gpu_poll(HvVirtio *v) {
 #if HV_WDDM
     HvGpu *gpu = v ? v->dev : NULL;
+    if (gpu && gpu->renderer && gpu->status>0) {
+        uint32_t next=__atomic_load_n(&desired_mode,__ATOMIC_ACQUIRE);
+        if (next!=gpu->mode) {
+            gpu->mode=next;
+            make_edid(gpu->edid,gpu->preferred_hz,next);
+            ++v->config_gen;
+            if (v->status & 4) {
+                v->config[0]|=1;
+                if (hv_pci_msix_enabled(&v->pci)) hv_pci_msix_notify(&v->pci,v->config_msix_vector);
+                else { v->isr|=2; hv_pci_set_intx(&v->pci,1); }
+            }
+        }
+    }
     if (!gpu || !uses_3d(gpu) || !hv3_fences_pending(gpu->renderer)) return;
     int need_egl = !hv3_async_only(gpu->renderer);
     if (need_egl && hv3_egl_bind(gpu->renderer) != 0) return;
@@ -163,7 +193,7 @@ static void detailed_timing(uint8_t *d, uint32_t w, uint32_t h, unsigned hz) {
     d[17] = 0x1a;
 }
 
-static void make_edid(uint8_t edid[128], unsigned hz) {
+static void make_edid(uint8_t edid[128], unsigned hz, uint32_t mode) {
     memset(edid, 0, 128);
     const uint8_t magic[] = {0, 255, 255, 255, 255, 255, 255, 0};
     memcpy(edid, magic, sizeof magic);
@@ -190,8 +220,9 @@ static void make_edid(uint8_t edid[128], unsigned hz) {
     /* viogpu3d derives its vsync timer from the first detailed timing.
        Keep the higher resolution alternatives at 60 Hz to avoid overflow
        in the EDID v1.4 16-bit pixel clock. */
-    detailed_timing(edid + 54, GPU_DEFAULT_WIDTH, GPU_DEFAULT_HEIGHT, hz);
-    detailed_timing(edid + 72, 2048, 1536, 60);
+    detailed_timing(edid + 54, mode ? mode>>16 : GPU_DEFAULT_WIDTH,
+                   mode ? mode&65535 : GPU_DEFAULT_HEIGHT, mode ? 60 : hz);
+    detailed_timing(edid + 72, 1920, 1080, 60);
     detailed_timing(edid + 90, 2732, 2048, 60);
     detailed_timing(edid + 108, HV_DISPLAY_MAX_WIDTH, HV_DISPLAY_MAX_HEIGHT, 60);
     uint8_t sum = 0;
@@ -419,8 +450,8 @@ static int gpu_control(HvVirtio *v, const HvVirtqElem *elem) {
     case GPU_GET_DISPLAY_INFO:
         response.header.type = GPU_DISPLAY_INFO;
         response.display.heads[0].enabled = 1;
-        response.display.heads[0].rect.width = GPU_DEFAULT_WIDTH;
-        response.display.heads[0].rect.height = GPU_DEFAULT_HEIGHT;
+        response.display.heads[0].rect.width = gpu->mode ? gpu->mode>>16 : GPU_DEFAULT_WIDTH;
+        response.display.heads[0].rect.height = gpu->mode ? gpu->mode&65535 : GPU_DEFAULT_HEIGHT;
         response_size = sizeof response.display;
         break;
     case GPU_GET_EDID: {
@@ -547,7 +578,8 @@ HvVirtio *hv_virtio_gpu_create(HvMachine *m, HvPcie *bus, HvFbDisplay *display) 
     virtio->config_len = 16;
     virtio->config[8] = 1; /* num_scanouts */
     gpu->display = display;
-    make_edid(gpu->edid, 60);
+    gpu->preferred_hz=60;
+    make_edid(gpu->edid,60,0);
 #if HV_WDDM
     const char *enable = getenv("HV_WINDOWS_3D");
     if (enable && !strcmp(enable, "1")) {
@@ -577,7 +609,10 @@ HvVirtio *hv_virtio_gpu_create(HvMachine *m, HvPcie *bus, HvFbDisplay *display) 
         memcpy(virtio->config + 12, &count, sizeof count);
         virtio->features |= GPU_FEATURE_3D;
         const char *refresh = getenv("HV_WINDOWS_3D_HZ");
-        if (refresh && !strcmp(refresh, "120")) make_edid(gpu->edid, 120);
+        if (refresh && !strcmp(refresh, "120")) gpu->preferred_hz=120;
+        gpu->mode=__atomic_load_n(&desired_mode,__ATOMIC_ACQUIRE);
+        virtio->config_write=clear_display_event;
+        make_edid(gpu->edid,gpu->preferred_hz,gpu->mode);
         __atomic_store_n(&gpu->status, status, __ATOMIC_RELEASE);
     }
 #endif
