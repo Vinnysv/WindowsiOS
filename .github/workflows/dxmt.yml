@@ -2,7 +2,7 @@ name: Build iOS DXMT renderer
 on:
   push:
     branches: [cpu-scaling]
-    paths: ['.github/workflows/dxmt.yml','scripts/build_wddm_dxmt.sh','scripts/dxmt_ios_memory.py']
+    paths: ['.github/workflows/dxmt.yml','scripts/build_wddm_dxmt.sh','scripts/dxmt_ios_memory.py','scripts/dxmt_queue_start.py']
   workflow_dispatch:
 permissions:
   contents: read
