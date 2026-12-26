@@ -15,6 +15,8 @@ struct WindowsGuestView: View {
     @AppStorage("windows.dockInput") private var dockInput = true
     @AppStorage("windows.tabletMouse") private var tabletMouse = false
     @State private var showDockReport = false
+    @State private var accessoryKeys = false
+    @State private var surfaceTools = false
     @State private var display3D = Display3DStatus()
     @State private var showing3DStatus = false
     @State private var confirmWindowTest = false
@@ -110,7 +112,36 @@ struct WindowsGuestView: View {
                 .offset(x: safe.leading, y: safe.top)
                 .accessibilityLabel("Windows display")
 
-                if externalDisplay {
+                if externalDisplay && !accessoryKeys && dockInput {
+                    DockPointerSurface(dock:dock) { surfaceTools.toggle() }
+                        .frame(width:width,height:height)
+                        .onAppear { dock.setSurface(true) }
+                        .onDisappear { dock.setSurface(false) }
+                        .overlay {
+                            VStack(spacing:12) {
+                                Image(systemName:"cursorarrow.motionlines").font(.largeTitle)
+                                Text("Windows mouse").font(.title2.bold())
+                                Text(dock.summary).font(.footnote)
+                                Text("Three-finger tap for controls").font(.callout)
+                            }
+                            .foregroundStyle(.secondary)
+                            .allowsHitTesting(false)
+                            .accessibilityHidden(true)
+                        }
+                        .overlay(alignment:.bottomTrailing) {
+                            if surfaceTools {
+                                HStack {
+                                    Button("Keyboard") { accessoryKeys=true }
+                                    Button("Hide") { surfaceTools=false }
+                                    controlsMenu
+                                }
+                                .padding(16)
+                                .background(.regularMaterial,in:Capsule())
+                                .padding(.bottom,safe.bottom+12)
+                                .padding(.trailing,safe.trailing+12)
+                            }
+                        }
+                } else if externalDisplay {
                     VStack(spacing: 0) {
                         Label("External display · " + dock.summary, systemImage: "display")
                             .font(.footnote.weight(.medium))
@@ -370,6 +401,12 @@ struct WindowsGuestView: View {
                 Button("Connection Details") { showDockReport = true }
             }
             if vm.hasExternalDisplay {
+                if dockInput {
+                    Button(accessoryKeys ? "Show Mouse Surface" : "Show Keyboard Panel") {
+                        accessoryKeys.toggle()
+                        surfaceTools = false
+                    }
+                }
                 Button("Match Monitor Resolution", systemImage: "display") {
                     WinIOSBridge.shared.requestMonitorMode()
                 }.disabled(!vm.usesExternalDisplay)

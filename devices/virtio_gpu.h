@@ -11,6 +11,7 @@ HvVirtio *hv_virtio_gpu_create(HvMachine *m, HvPcie *bus, HvFbDisplay *display);
 /* Poll with dev_mu held. Stop after the last vCPU is joined. */
 void hv_virtio_gpu_poll(HvVirtio *v);
 void hv_virtio_gpu_set_output(unsigned width, unsigned height);
+uint32_t hv_virtio_gpu_output(void);
 void hv_virtio_gpu_retry_output(void);
 uint32_t hv_virtio_gpu_mode_events(void);
 uint32_t hv_virtio_gpu_mode_acks(void);

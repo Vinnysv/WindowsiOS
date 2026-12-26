@@ -10,6 +10,9 @@
    Locks are accepted but not enforced: macOS only writes to a server that offers them, and there is one client. */
 #include "share.h"
 #include "net_slirp.h"
+#if HV_WDDM
+#include "virtio_gpu.h"
+#endif
 
 #include <TargetConditionals.h>
 #include <copyfile.h>
@@ -956,6 +959,15 @@ static const char shared_files_page[] =
 
 static int serve_henge(Conn *c, Request *r) {
     const char *what = r->path + strlen("/.henge/");
+#if HV_WDDM
+    if (!strcmp(what,"monitor") && !strcmp(r->method,"GET")) {
+        if (body_discard(c,r) != 0) return -1;
+        uint32_t mode=hv_virtio_gpu_output();
+        char text[48];
+        int size=snprintf(text,sizeof text,"Monitor1 %u %u\n",mode>>16,mode&65535u);
+        return respond(c,r,200,"OK","Content-Type: text/plain\r\nCache-Control: no-store\r\n",text,(size_t)size);
+    }
+#endif
     if (!strcmp(what, "files") && !strcmp(r->method, "GET")) {
         if (body_discard(c, r) != 0) return -1;
         return respond(c, r, 200, "OK",

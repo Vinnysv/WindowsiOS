@@ -120,6 +120,7 @@ static int uses_3d(const HvGpu *gpu) {
 // One connector. The UIKit thread publishes only a size. Device changes
 // and the configuration IRQ run on the queue owner with dev_mu held.
 static uint32_t desired_mode;
+uint32_t hv_virtio_gpu_output(void) { return __atomic_load_n(&desired_mode,__ATOMIC_ACQUIRE); }
 static uint32_t resend_output;
 static uint32_t mode_events,mode_acks;
 void hv_virtio_gpu_retry_output(void) {

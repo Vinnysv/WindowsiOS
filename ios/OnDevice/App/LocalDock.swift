@@ -20,6 +20,11 @@ final class LocalDock: ObservableObject {
     private var previousHover: CGPoint?
     private var lastMotionTime: TimeInterval = 0
     private var forwarding = false
+    private var surfaceActive = false
+    private var surfaceDown: UInt8 = 0
+    private var lastSurfaceMove: TimeInterval = 0
+    private var lastRawWheel: TimeInterval = 0
+    private var surfaceClicks: UInt64 = 0
     private var keyboard: GCKeyboardInput?
     private var pressed = Set<UInt8>()
     private var buttons: UInt8 = 0
@@ -35,7 +40,8 @@ final class LocalDock: ObservableObject {
             "\niOS keyboard  " + (hasKeyboard ? "Detected" : "Unavailable") +
             "\nRaw moves / hover  " + String(rawEvents) + " / " + String(hoverEvents) +
             "\nForwarded moves  " + String(motions) +
-            "\nMouse route  " + (tabletMouse ? "Tablet" : "Relative") +
+            "\nSurface clicks  " + String(surfaceClicks) +
+            "\nMouse route  " + (surfaceActive ? "Pointer surface" : tabletMouse ? "Tablet" : "Relative") +
             "\nEthernet route  " + (ethernet ? "Active" : "Not detected")
         return detected + "\n\n" + WinIOSBridge.shared.dockReport
     }
@@ -106,6 +112,7 @@ final class LocalDock: ObservableObject {
                 guard let self, self.valid(token) else { return }
                 self.rawEvents &+= 1
                 self.lastMotionTime = ProcessInfo.processInfo.systemUptime
+                if self.surfaceActive && (self.surfaceDown != 0 || self.lastMotionTime-self.lastSurfaceMove < 0.25) { return }
                 self.forward(dx: dx, dy: dy)
             }
         }
@@ -113,6 +120,9 @@ final class LocalDock: ObservableObject {
             button?.pressedChangedHandler = { [weak self] _, _, down in
                 Task { @MainActor [weak self] in
                     guard let self, self.valid(token) else { return }
+                    if self.surfaceActive && bit == 1 && (UIAccessibility.isAssistiveTouchRunning ||
+                        self.surfaceDown != 0 || ProcessInfo.processInfo.systemUptime-self.lastSurfaceMove<0.25) &&
+                        (self.buttons & bit) == 0 { return }
                     if down { self.buttons |= bit } else { self.buttons &= ~bit }
                     if self.tabletMouse {
                         if bit <= 4 { PointerController.shared.setHeldButton(bit, down:down) }
@@ -133,6 +143,7 @@ final class LocalDock: ObservableObject {
             guard dy.isFinite else { return }
             Task { @MainActor [weak self] in
                 guard let self, self.valid(token) else { return }
+                self.lastRawWheel = ProcessInfo.processInfo.systemUptime
                 self.wheel += max(-8, min(8, dy))
                 let steps = Int8(self.wheel.rounded(.towardZero))
                 self.wheel -= Float(steps)
@@ -174,7 +185,37 @@ final class LocalDock: ObservableObject {
         if dx.isFinite && dy.isFinite && (dx != 0 || dy != 0) { forward(dx:dx,dy:dy) }
     }
 
+    func setSurface(_ enabled:Bool) {
+        if !enabled { endSurfacePress() }
+        surfaceActive=enabled
+        previousHover=nil
+    }
+
+    func surfacePoint(_ x:Double, _ y:Double, _ state:UInt8) {
+        guard surfaceActive, valid(generation) else { return }
+        if !forwarding { return }
+        if state != 0 && surfaceDown == 0 { surfaceClicks &+= 1 }
+        if state == 0 && surfaceDown == 0 { hoverEvents &+= 1 }
+        lastSurfaceMove=ProcessInfo.processInfo.systemUptime
+        motions &+= 1
+        surfaceDown=state
+        PointerController.shared.moveAbsolute(x:x,y:y,extraButtons:state)
+    }
+
+    func endSurfacePress() {
+        guard surfaceDown != 0 else { return }
+        surfaceDown=0
+        let p=PointerController.shared
+        p.moveAbsolute(x:p.cursorX,y:p.cursorY)
+    }
+
+    func surfaceScroll(_ amount:Int8) {
+        guard surfaceActive, forwarding, valid(generation), ProcessInfo.processInfo.systemUptime-lastRawWheel>0.15 else { return }
+        PointerController.shared.scroll(steps:amount)
+    }
+
     func releaseInput() {
+        endSurfacePress()
         generation &+= 1
         keyboard?.keyChangedHandler = nil
         for mouse in mice {
