@@ -5,17 +5,23 @@ import statistics as st
 import sys
 from hashlib import sha256
 
-# Freeze the exact sparse-cache and GPU burst changes. Keep comparing
+# Freeze the exact changes since: sparse cache, GPU bursts, global kernel
+# translations, wake-up watching and background disk transfers. Keep comparing
 # every benchmark against the original independent build 112 checkout.
 reviewed = {
-    'core/cpu.h': '39b2d69e212cc3ec5bd463d361d9e8364677d826eddba8b4dfb04ca0a02069f5',
-    'core/machine.h': 'da247a4cce211319bb1ba7692380612265eec54f2eaec698aaf058e25485742a',
-    'core/machine.c': '1da0d22f1b985d381766c9c9c8e0f62643e7fde19e9511689bd08c5e82827415',
+    'core/cpu.h': '1bf5f795959a51ceba8ff9665db71de77861bc530351d6ac3d7f9103a14e44ef',
+    'core/machine.h': '65d4a419dd5f4e6ab8552cb975b286c64ca786263df2c68b9645f9d602f8bcd5',
+    'core/machine.c': 'fee2efa533de22bfd6b7e1b5c4c9e3737eb06c23a47ea457f2b19b4cb4936d59',
     'core/memop.h': '3358fda3d0979442bcb4b2b152874f1d06328dba9d54dcd12ca023a2150f2e9d',
     'core/memop.c': '5c18c64269515c9c6a6b36b781ab5215a1b9ae88bca75c536a113ec1670651e7',
     'core/gpu_memory.h': '624f469d40338dd0229f67c3c4e69be737e680f6c74268577e494c29c06a651a',
-    'core/mmu.c': '5e8b57587d8998684d22baa833ac0ded567205e4071fb837c3f079b1ad69177a',
-    'core/dispatch.c': '3bdc525c9f231ba23c1b3fe676d2651a63591d76b33e1f28400fb12244f4d42c',
+    'core/mmu.c': 'be7cae32b61de5e9ec61fa53894d151470960c8ff6712d8346cb1934de90b882',
+    'core/dispatch.c': 'f19fd547044c36d6e5f80dc2a2fdee46939d8d4255d772b1810fd2fa42b30cb8',
+    'core/exception.c': '5f6ad430fb2207efaa1e1ff54a7434dfe6582c306f6d91b7276a743c10ae9e25',
+    'core/mmu.h': '8b2a13965b2925b8b5c1663697e2d3cb328f6234c335da7bd5cdca55caf06511',
+    'core/sysreg.c': '5744d75a892691515087ded782406cc64b94d20982723a1023c1055bdec80d88',
+    'devices/nvme.c': '7e35f8d5426c7db4a95a653c3b753416d5c94363c5f914814d56ff786ef18149',
+    'devices/nvme.h': 'f18a04c73de48e467799dc24ae459ffa91db54ce9bee676355cacaecee906a09',
 }
 for name, expected in reviewed.items():
     if sha256(Path(name).read_bytes().replace(b'\r\n',b'\n')).hexdigest() != expected:
