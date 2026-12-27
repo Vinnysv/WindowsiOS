@@ -724,9 +724,9 @@ static int wait_for_interrupt(HvCpu *cpu) {
         if (spin_us) hv_perf_add(p->perf, HV_PERF_SPIN_HITS, 1);
     }
     if (most_us) {
-        uint64_t waited = ((p->wake_pending ? p->woken_at : mach_absolute_time()) - t0) / 24;
-        if ((int64_t)waited < 0) waited = 0;
-        if (waited > most_us) p->spin_us /= 2;
+        /* Negative if the wake-up came before the WFI did. */
+        int64_t waited = (int64_t)((p->wake_pending ? p->woken_at : mach_absolute_time()) - t0) / 24;
+        if (waited > (int64_t)most_us) p->spin_us /= 2;
         else if (slept && p->wake_pending) p->spin_us = p->spin_us < 5 ? 5 : p->spin_us * 2 < most_us ? p->spin_us * 2 : most_us;
     }
     p->wake_pending = 0;

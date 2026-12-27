@@ -1,5 +1,6 @@
 #include "exception.h"
 
+#include <mach/mach_time.h>
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -171,6 +172,7 @@ static uint64_t psci(HvCpu *cpu, uint64_t fn) {
         t->x[0] = context;
         t->parked_off = 1;
         __atomic_store_n(&t->off, 0, __ATOMIC_RELEASE);
+        pcs->woken_at = mach_absolute_time();
         pcs->wake_pending = 1;
         pthread_cond_signal(&pcs->wake_cv);
         pthread_mutex_unlock(&pcs->wake_mu);
