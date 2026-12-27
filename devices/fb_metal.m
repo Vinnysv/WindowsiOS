@@ -14,6 +14,7 @@
 #include "fb_display.h"
 #if TARGET_OS_IPHONE
 #include "fb_damage.h"
+#include "frame_path.h"
 #include "frame_queue.h"
 #include "gpu_preview.h"
 #include "gpu_stats.h"
@@ -98,7 +99,11 @@ static NSString *const kDesktopShaderSource =
      "}\n";
 #endif
 
+#if TARGET_OS_IPHONE && HV_WDDM
+@interface HvFbMetalPresenter : NSObject <CAMetalDisplayLinkDelegate> {
+#else
 @interface HvFbMetalPresenter : NSObject {
+#endif
 @public
     HvFbDisplay *fb;
     os_unfair_lock lock;
@@ -142,6 +147,22 @@ static NSString *const kDesktopShaderSource =
     _Atomic bool missed;
     BOOL monitor; // under the presenter lock
     HvFrameQueue frames;
+    // The other way to a monitor, see frame_path.h. While linkOn, only the
+    // link's thread draws, and what follows down to linkFlip is its own. The
+    // render queue starts and stops it.
+    _Atomic bool linkOn, flipPosted;
+    _Atomic uint64_t linkBeat;
+    _Atomic unsigned linkBusy;
+    dispatch_semaphore_t flipSignal, linkEnded;
+    uint64_t linkTarget, linkShown, linkFlip;
+    unsigned linkHz;
+    double linkRefresh, linkNext;     // of the monitor, and when it shows next
+    unsigned linkStalls;              // render queue only, like the next two
+    uint64_t linkStalled;
+    double linkRetry;
+    os_unfair_lock pathLock; // innermost
+    HvLatch latch;
+    HvPathTrial trial;
 #endif
 #endif
 }
@@ -156,6 +177,10 @@ static NSString *const kDesktopShaderSource =
 
 #if TARGET_OS_IPHONE && HV_WDDM
 _Atomic uint32_t hv_monitor_depth;
+static _Atomic uint32_t path_stats[HV_PATH_STATS];
+void hv_fb_metal_path_stats(uint32_t out[HV_PATH_STATS]) {
+    for (int i = 0; i < HV_PATH_STATS; i++) out[i] = atomic_load(&path_stats[i]);
+}
 #endif
 
 @implementation HvFbMetalPresenter
@@ -176,6 +201,15 @@ _Atomic uint32_t hv_monitor_depth;
         atomic_init(&refreshAvailable, false);
         atomic_init(&direct, false);
         atomic_init(&missed, false);
+        atomic_init(&linkOn, false);
+        atomic_init(&flipPosted, false);
+        atomic_init(&linkBeat, 0);
+        atomic_init(&linkBusy, 0);
+        flipSignal = dispatch_semaphore_create(0);
+        linkEnded = dispatch_semaphore_create(0);
+        pathLock = OS_UNFAIR_LOCK_INIT;
+        hv_path_start(&trial);
+        hv_latch_start(&latch);
 #endif
 #endif
         device = MTLCreateSystemDefaultDevice();
@@ -309,6 +343,11 @@ _Atomic uint32_t hv_monitor_depth;
 #if HV_WDDM
     monitor = [newLayer.name isEqualToString:@"monitor"];
     hv_frames_reset(&frames);
+    if (monitor) { // another monitor, or another size: measure again
+        os_unfair_lock_lock(&pathLock);
+        hv_path_start(&trial);
+        os_unfair_lock_unlock(&pathLock);
+    }
     atomic_store_explicit(&idle, true, memory_order_release);
     if (!newLayer) [self syncDisplayLink:0];
 #endif
@@ -346,6 +385,9 @@ _Atomic uint32_t hv_monitor_depth;
         dispatch_source_cancel(timer);
         timer = nil;
         timerRate = 0;
+#if TARGET_OS_IPHONE && HV_WDDM
+        dispatch_async(renderQueue, ^{ [self leaveToPush]; }); // no tick will
+#endif
     }
     os_unfair_lock_unlock(&lock);
 }
@@ -407,6 +449,187 @@ _Atomic uint32_t hv_monitor_depth;
 }
 #endif
 
+#if HV_WDDM
+// ---- Frames for a monitor through its own display link ----
+
+- (void)path:(uint32_t)path published:(double)published shown:(double)shown {
+    os_unfair_lock_lock(&pathLock);
+    hv_path_report(&trial, path, published, shown);
+    [self publishPath];
+    os_unfair_lock_unlock(&pathLock);
+}
+
+- (void)publishPath {
+    const HvPathTrial *t = &trial;
+    uint32_t out[HV_PATH_STATS] = {t->settled, t->path};
+    for (int p = 0; p < 2; p++) {
+        out[2 + 3 * p] = t->count[p];
+        out[3 + 3 * p] = t->late[p];
+        out[4 + 3 * p] = t->count[p] ? (uint32_t)(t->delay[p] / t->count[p] * 1e6) : 0;
+    }
+    out[8] = (uint32_t)(latch.margin * 1e6);
+    for (int i = 0; i < HV_PATH_STATS; i++) atomic_store(&path_stats[i], out[i]);
+}
+
+// On the render queue. Whether this tick is to draw: not while the link does.
+- (BOOL)drawsHere {
+    os_unfair_lock_lock(&lock);
+    CAMetalLayer *to = monitor && device && queue ? layer : nil;
+    uint64_t target = targetID;
+    unsigned hz = MAX(frameLimit, 30u);
+    os_unfair_lock_unlock(&lock);
+    os_unfair_lock_lock(&pathLock);
+    BOOL want = trial.path == HV_PATH_LINK;
+    os_unfair_lock_unlock(&pathLock);
+    want = want && to && hv3_has_frame() && !hv3_firmware_forced() &&
+           !(glink_preview_enabled() && glink_preview_available());
+    if (atomic_load(&linkOn)) {
+        if (want && linkTarget == target && linkHz == hz) {
+            if (CACurrentMediaTime() - atomic_load(&linkBeat) / 1e6 < 0.5) return NO;
+            // It stopped calling, as it does while the app is not on screen.
+            if (linkStalled != target) linkStalls = 0;
+            linkStalled = target;
+            linkRetry = CACurrentMediaTime() + 3;
+            if (++linkStalls >= 4) {
+                os_unfair_lock_lock(&pathLock);
+                hv_path_failed(&trial, HV_PATH_LINK);
+                [self publishPath];
+                os_unfair_lock_unlock(&pathLock);
+            }
+            fprintf(stderr, "winvm: the monitor's display link stopped (%u), presenting without it\n", linkStalls);
+            want = NO;
+        }
+        [self leaveToPush];
+    }
+    if (!want || (linkStalled == target && CACurrentMediaTime() < linkRetry) || ![self prepareScanout]) return YES;
+    linkTarget = target;
+    linkHz = hz;
+    linkShown = 0;
+    linkFlip = lastFlip;
+    linkRefresh = 1.0 / MIN(hz, 60u);
+    linkNext = 0;
+    os_unfair_lock_lock(&pathLock);
+    hv_latch_start(&latch);
+    os_unfair_lock_unlock(&pathLock);
+    atomic_store(&linkBeat, (uint64_t)(CACurrentMediaTime() * 1e6));
+    atomic_store(&linkOn, true);
+    NSThread *thread = [[NSThread alloc] initWithTarget:self selector:@selector(runLink:) object:to];
+    thread.name = @"Monitor";
+    thread.qualityOfService = NSQualityOfServiceUserInteractive;
+    [thread start];
+    return NO;
+}
+
+// On the render queue. After this the layer's drawables are for ticks again.
+- (void)leaveToPush {
+    if (!atomic_exchange(&linkOn, false)) return;
+    dispatch_semaphore_signal(flipSignal);
+    dispatch_semaphore_wait(linkEnded, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    lastFlip = linkFlip;
+    submittedID = 0; // draw what is there now, whatever was drawn last
+    os_unfair_lock_lock(&lock);
+    hv_frames_reset(&frames);
+    os_unfair_lock_unlock(&lock);
+}
+
+- (void)runLink:(CAMetalLayer *)to {
+    @autoreleasepool {
+        CAMetalDisplayLink *link = [[CAMetalDisplayLink alloc] initWithMetalLayer:to];
+        link.delegate = self;
+        link.preferredFrameLatency = 1;
+        link.preferredFrameRateRange = CAFrameRateRangeMake(MIN(linkHz, 60u), linkHz, linkHz);
+        [link addToRunLoop:NSRunLoop.currentRunLoop forMode:NSDefaultRunLoopMode];
+        while (atomic_load(&linkOn)) {
+            @autoreleasepool {
+                [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode
+                                       beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.05]];
+            }
+        }
+        [link invalidate];
+    }
+    dispatch_semaphore_signal(linkEnded);
+}
+
+- (void)metalDisplayLink:(CAMetalDisplayLink *)link needsUpdate:(CAMetalDisplayLinkUpdate *)update {
+    double now = CACurrentMediaTime();
+    atomic_store(&linkBeat, (uint64_t)(now * 1e6));
+    double target = update.targetPresentationTimestamp, step = target - linkNext;
+    if (step > 1 / 250.0 && step < 1 / 25.0) linkRefresh = step;
+    linkNext = target;
+    if (!atomic_load(&linkOn) || atomic_load(&linkBusy) >= 2) return;
+    Hv3Frame frame = {0};
+    id<MTLTexture> cursor = nil;
+    id owner = nil;
+    id<MTLTexture> source = hv3_frame(&frame, &cursor, &owner);
+    if (!source) return; // the next tick sees to that
+    uint64_t had = frame.generation;
+    os_unfair_lock_lock(&pathLock);
+    double until = hv_latch_until(&latch, now, update.targetTimestamp, had != linkShown, frame.published);
+    int first = hv_latch_takes_first(&latch);
+    os_unfair_lock_unlock(&pathLock);
+    while (now < until && atomic_load(&linkOn)) {
+        dispatch_semaphore_wait(flipSignal, dispatch_time(DISPATCH_TIME_NOW, (int64_t)((until - now) * 1e9)));
+        atomic_store(&flipPosted, false); // before looking, so a flip after this signals again
+        source = hv3_frame(&frame, &cursor, &owner);
+        if (!source) return;
+        if (first && frame.generation != had) break;
+        now = CACurrentMediaTime();
+    }
+    if (frame.generation == linkShown || source.device != device) return;
+    id<CAMetalDrawable> drawable = update.drawable;
+    id<MTLCommandBuffer> cb = drawable ? [queue commandBuffer] : nil;
+    if (!cb) return;
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = drawable.texture;
+    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!enc) return;
+    CGSize size = CGSizeMake(drawable.texture.width, drawable.texture.height);
+    float to = (float)(size.width / size.height), from = (float)frame.width / frame.height, scale[2] = {1, 1};
+    if (to > from) scale[0] = from / to;
+    else scale[1] = to / from;
+    [self encodeScanout:enc source:source frame:frame scale:scale cursor:cursor size:size];
+    [enc endEncoding];
+    testWindow(cb, source, frame);
+    os_unfair_lock_lock(&lock);
+    BOOL current = linkTarget == targetID && layer && hv3_has_frame() && !hv3_firmware_forced();
+    os_unfair_lock_unlock(&lock);
+    if (!current) return;
+    BOOL newFlip = frame.flip != linkFlip;
+    uint64_t skipped = newFlip && linkFlip && frame.flip > linkFlip ? frame.flip - linkFlip - 1 : 0;
+    double published = frame.published, refresh = linkRefresh;
+    os_unfair_lock_lock(&pathLock);
+    if (newFlip) hv_latch_took(&latch, skipped);
+    os_unfair_lock_unlock(&pathLock);
+    atomic_fetch_add(&linkBusy, 1);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+        __attribute__((objc_precise_lifetime)) id lease = owner;
+        (void)lease;
+        if (completed.status != MTLCommandBufferStatusCompleted)
+            atomic_store_explicit(&self->failed, true, memory_order_release);
+        atomic_fetch_sub(&self->linkBusy, 1);
+    }];
+    [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+        double shown = presented.presentedTime;
+        glink_stats_presented(shown, NO);
+        if (newFlip) glink_stats_scanout(published, shown, skipped);
+        os_unfair_lock_lock(&self->pathLock);
+        hv_latch_shown(&self->latch, target, shown, refresh);
+        if (newFlip) hv_path_report(&self->trial, HV_PATH_LINK, published, shown);
+        [self publishPath];
+        os_unfair_lock_unlock(&self->pathLock);
+    }];
+    [cb commit];
+    [drawable present];
+    glink_stats_submitted(0, NO);
+    linkShown = frame.generation;
+    linkFlip = frame.flip;
+    atomic_fetch_add_explicit(&framesPresented, 1, memory_order_relaxed);
+}
+#endif
+
 // All desktop blits and reads of the private texture are ordered on queue.
 // A staging buffer belongs to a single frame until its completion handler
 // releases that slot. If both slots are occupied, the next tick samples the
@@ -447,6 +670,9 @@ _Atomic uint32_t hv_monitor_depth;
 
 - (void)tick {
     @autoreleasepool {
+#if HV_WDDM
+        if (![self drawsHere]) return;
+#endif
         unsigned busy = atomic_load_explicit(&inFlight, memory_order_acquire);
         if (busy == 3) {
 #if HV_WDDM
@@ -652,6 +878,7 @@ _Atomic uint32_t hv_monitor_depth;
 #if HV_WDDM
             if (newFlip) glink_stats_scanout(published, presented.presentedTime, skipped);
             if (queues) [self monitorShowed:ticket submitted:submitted counted:presented.presentedTime > 0];
+            if (queues && newFlip) [self path:HV_PATH_PUSH published:published shown:presented.presentedTime];
 #endif
         }];
         [cb presentDrawable:drawable];
@@ -820,6 +1047,10 @@ void hv_fb_metal_set_frame_limit(HvFbDisplay *fb, unsigned frame_limit) {
 void hv_fb_metal_wake(HvFbDisplay *fb) {
 #if TARGET_OS_IPHONE && HV_WDDM
     HvFbMetalPresenter *p = presenter(fb, NO);
+    if (p && atomic_load(&p->linkOn)) {
+        if (!atomic_exchange(&p->flipPosted, true)) dispatch_semaphore_signal(p->flipSignal);
+        return;
+    }
     if (p && (atomic_load_explicit(&p->direct, memory_order_acquire) ||
              atomic_load_explicit(&p->idle, memory_order_acquire) ||
              (atomic_load_explicit(&p->linkRate,memory_order_relaxed) &&

@@ -4,6 +4,7 @@
 #include "gpu3d.h"
 #include "gpu3d_display.h"
 #include "virtio_gpu.h"
+#include "frame_path.h"
 #include "frame_queue.h"
 
 #include "hvsparse.h"
@@ -849,6 +850,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     uint64_t bankRotations = 0, bankRetained = 0;
     uint64_t profile[HV_PROF_COUNT] = {0};
     uint64_t perf[HV_PERF_COUNT] = {0};
+    uint32_t path[HV_PATH_STATS];
+    hv_fb_metal_path_stats(path);
     double wfiIdlePct = _lastWfiIdlePct;
     if (running) {
         hv_winvm_usb_stats(&kbdReady, &tabReady, &usbDelivered);
@@ -974,6 +977,16 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"device_waits: %llu\n"
         @"device_wait_ms: %.1f\n"
         @"device_wait_longest_ms: %.2f\n"
+        @"gpu_thread_turns: %llu\n"
+        @"gpu_thread_ms: %.1f\n"
+        @"gpu_thread_longest_ms: %.2f\n"
+        @"code_made: %llu\n"
+        @"code_kept: %llu\n"
+        @"code_drops: %llu\n"
+        @"code_writes_spared: %llu\n"
+        @"monitor_path: %s %s\n"
+        @"monitor_push: %u frames, %u late, %u us\n"
+        @"monitor_link: %u frames, %u late, %u us, margin %u us\n"
         @"cpu_sleeps: %llu\n"
         @"cpu_wake_ms: %.1f\n"
         @"cpu_spin_hits: %llu\n"
@@ -1082,6 +1095,12 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         perf[HV_PERF_DEV_WAITS],
         perf[HV_PERF_DEV_WAIT_TICKS] / 24000.0, /* the counter runs at 24 MHz */
         perf[HV_PERF_DEV_WAIT_LONGEST] / 24000.0,
+        perf[HV_PERF_GPU_BATCHES],
+        perf[HV_PERF_GPU_TICKS] / 24000.0,
+        perf[HV_PERF_GPU_LONGEST] / 24000.0,
+        perf[HV_PERF_CODE_MADE], perf[HV_PERF_CODE_REVIVED], perf[HV_PERF_CODE_DROPS], perf[HV_PERF_CODE_SPARED],
+        path[0] ? "chosen" : "trying", path[1] == HV_PATH_LINK ? "link" : "push",
+        path[2], path[3], path[4], path[5], path[6], path[7], path[8],
         perf[HV_PERF_SLEEPS],
         perf[HV_PERF_WAKE_TICKS] / 24000.0,
         perf[HV_PERF_SPIN_HITS],

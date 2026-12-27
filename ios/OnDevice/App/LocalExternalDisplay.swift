@@ -11,6 +11,8 @@ final class LocalExternalDisplayDelegate: UIResponder, UIWindowSceneDelegate {
         guard let scene = scene as? UIWindowScene else { return }
         scene.screen.overscanCompensation = .none // a monitor shows every pixel
         let window = UIWindow(windowScene: scene)
+        window.isOpaque = true
+        window.backgroundColor = nil
         let controller = UIViewController()
         controller.view = ExternalWindowsCanvas()
         window.rootViewController = controller
@@ -32,8 +34,14 @@ private final class ExternalWindowsCanvas: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = .black
+        // One opaque layer over the whole monitor, pixel for pixel. Anything
+        // else on the screen, even a background behind this, gives the system
+        // a reason to combine them first, which costs a refresh.
+        isOpaque = true
+        backgroundColor = nil
         isUserInteractionEnabled = false
+        metalLayer.isOpaque = true
+        metalLayer.presentsWithTransaction = false
         metalLayer.device = MTLCreateSystemDefaultDevice()
         metalLayer.pixelFormat = .bgra8Unorm
         metalLayer.framebufferOnly = true
