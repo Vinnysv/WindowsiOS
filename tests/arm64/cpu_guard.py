@@ -18,12 +18,21 @@ def run(suffix):
         raise SystemExit("Missing CPU measurements")
     return rows
 trials = []
-for i in range(8):
-    versions = (baseline,"") if i % 2 == 0 else ("",baseline)
-    trials.append({v:run(v) for v in versions})
+def measure(pairs):
+    for i in range(pairs):
+        versions = (baseline,"") if i % 2 == 0 else ("",baseline)
+        trials.append({v:run(v) for v in versions})
+def changes(n):
+    return [100*(p[baseline][n]/p[""][n]-1) for p in trials]
+measure(8)
+# Six workers on four cores differ by 8% from one run to the next, so eight
+# pairs can miss the limit by chance. All of the pairs count in the decision.
+if any(statistics.median(changes(n)) < -2 for n in [1,6]):
+    print("guard: measuring 32 more pairs")
+    measure(32)
 failed = []
 for n in [1,6]:
-    gains = [100*(p[baseline][n]/p[""][n]-1) for p in trials]
+    gains = changes(n)
     center = statistics.median(gains)
     print(f"guard {n} worker(s) vs {baseline} median {center:+.2f}%  pairs",
           " ".join(f"{v:+.2f}" for v in gains))
