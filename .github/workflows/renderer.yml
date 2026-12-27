@@ -2,7 +2,7 @@ name: Build iOS VirtIO renderer
 on:
   push:
     branches: [cpu-scaling]
-    paths: ['.github/workflows/renderer.yml','scripts/build_wddm_virgl.sh','scripts/guard_neptune_maps.py','scripts/neptune_poll.*','scripts/virgl_shared_map.py','scripts/dxmt_shared_map.inc','tests/wddm/shared_metal.mm']
+    paths: ['.github/workflows/renderer.yml','scripts/build_wddm_virgl.sh','scripts/guard_neptune_maps.py','scripts/neptune_poll.*','scripts/virgl_shared_map.py','scripts/virgl_submission.py','scripts/dxmt_shared_map.inc','scripts/dxmt_shared_order.inc','tests/wddm/shared_metal.mm','tests/wddm/shared_order.cpp']
   workflow_dispatch:
 permissions:
   contents: read
@@ -23,6 +23,7 @@ jobs:
           MTL_DEBUG_LAYER=1 ./shared_metal
           ./shared_metal
           clang++ -std=c++20 -g -O1 -fsanitize=address,undefined tests/wddm/shared_map.cpp -o shared_map && ./shared_map
+          clang++ -std=c++20 -g -O1 -fsanitize=thread tests/wddm/shared_order.cpp -o shared_order && ./shared_order
   renderer:
     if: github.event.repository.private == false
     runs-on: macos-26-intel

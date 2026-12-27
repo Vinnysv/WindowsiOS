@@ -17,7 +17,14 @@ if [[ ${SANITIZE:-0} == 1 ]]; then cxx+=(-fsanitize=address,undefined -fno-sanit
 "${cxx[@]}" tests/wddm/shared_map.cpp -o "$b/shared_map"
 "${cxx[@]/-fsanitize=address,undefined/-fsanitize=thread}" tests/wddm/shared_map.cpp -o "$b/shared_map_threads"
 "${cc[@]}" tests/wddm/frame_queue.c -o "$b/frame_queue"
-for suite in protocol pci aperture resources fences device presentation frame_queue shared_map shared_map_threads; do
+"${cxx[@]}" tests/wddm/shared_order.cpp -o "$b/shared_order"
+"${cxx[@]/-fsanitize=address,undefined/-fsanitize=thread}" tests/wddm/shared_order.cpp -o "$b/shared_order_threads"
+# The older host disk code assumes Darwin's F_BARRIERFSYNC is present.
+sed 's/fcntl(d->fd, F_BARRIERFSYNC)/fsync(d->fd)/' host/disk.c > "$b/disk.c"
+disk=(tests/wddm/disk_queues.c devices/nvme.c devices/pcie.c "$b/disk.c")
+"${cc[@]}" "${disk[@]}" -o "$b/disk_queues"
+"${cc[@]/-fsanitize=address,undefined/-fsanitize=thread}" "${disk[@]}" -o "$b/disk_queues_threads"
+for suite in protocol pci aperture resources fences device presentation frame_queue shared_map shared_map_threads shared_order shared_order_threads disk_queues disk_queues_threads; do
     echo "== $suite"
     # The thread sanitizer needs a fixed address layout.
     timeout 60 setarch "$(uname -m)" -R "$b/$suite"
