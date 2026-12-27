@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <sched.h>
 #include <unistd.h>
 
 #define NVF_PA 0x40000000ull
@@ -41,8 +42,9 @@ static int nvf_submit(NvFixture *f, unsigned qid, const uint32_t cmd[16]) {
     /* It may complete on another thread. The phase bit comes last. */
     const uint32_t *status = (const uint32_t *)(cq + slot * sizeof result) + 3;
     for (long spins = 0; ((__atomic_load_n(status, __ATOMIC_ACQUIRE) >> 16) & 1) != f->phase[qid]; spins++) {
-        if (spins > 200000) break;
-        if (spins > 100) usleep(50);
+        /* Sleeping here would be timed as the controller's. */
+        if (spins > 20000000) break;
+        if (spins > 100) sched_yield();
     }
     memcpy(result, cq + slot * sizeof result, sizeof result);
     if (result[2] != ((qid << 16) | next) || (result[3] & 0xffff) != f->cid ||
