@@ -38,6 +38,12 @@ static int nvf_submit(NvFixture *f, unsigned qid, const uint32_t cmd[16]) {
     words[0] = (words[0] & 0xffff) | ((uint32_t)++f->cid << 16);
     memcpy(sq + slot * sizeof words, words, sizeof words);
     nvf_reg(f, 0x1000 + 8*qid, next, 4);
+    /* It may complete on another thread. The phase bit comes last. */
+    const uint32_t *status = (const uint32_t *)(cq + slot * sizeof result) + 3;
+    for (long spins = 0; ((__atomic_load_n(status, __ATOMIC_ACQUIRE) >> 16) & 1) != f->phase[qid]; spins++) {
+        if (spins > 200000) break;
+        if (spins > 100) usleep(50);
+    }
     memcpy(result, cq + slot * sizeof result, sizeof result);
     if (result[2] != ((qid << 16) | next) || (result[3] & 0xffff) != f->cid ||
         ((result[3] >> 16) & 1) != f->phase[qid]) {
@@ -81,8 +87,12 @@ static int nvf_reset(NvFixture *f) {
 
 static void nvf_close(NvFixture *f) {
     if (f->nv) {
-        pthread_mutex_destroy(&f->nv->mu);
+#ifdef HV_NVME_WORKERS
+        hv_nvme_stop(f->nv);
+#else
         free(f->nv->io_buf);
+#endif
+        pthread_mutex_destroy(&f->nv->mu);
         free(f->nv);
     }
     free(f->bus);

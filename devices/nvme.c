@@ -1,6 +1,9 @@
 #include "nvme.h"
 
 #include <mach/mach_time.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,7 +39,7 @@ typedef struct NvmeCqe {
 } NvmeCqe;
 
 static uint32_t page_size_of(const HvNvme *nv) {
-    uint32_t mps = (nv->cc >> 7) & 0xf;
+    uint32_t mps = (__atomic_load_n(&nv->cc, __ATOMIC_RELAXED) >> 7) & 0xf;
     if (mps > 4) mps = 4;
     return 1u << (12 + mps);
 }
@@ -95,22 +98,36 @@ static int nvme_dma_prp(HvNvme *nv, uint64_t prp1, uint64_t prp2, void *buf, uin
 
 #include "nvme_plan.inc"
 
-static void nvme_update_intx(HvNvme *nv) {
+/* Interrupts are raised with nv->mu released: `irqs` collects the vectors, one
+   bit each, and INTX says that the line may have to change. */
+#define INTX (1u << 31)
+
+static void nvme_raise(HvNvme *nv, uint32_t irqs) {
+    if (!irqs) return;
+    hv_dev_lock(nv->m);
     if (hv_pci_msix_enabled(&nv->pci)) {
-        hv_pci_set_intx(&nv->pci, 0);
-        return;
-    }
-    uint32_t active = 0;
-    for (int i = 0; i < HV_NVME_MAX_QUEUES; i++) {
-        if (nv->cq[i].valid && nv->cq[i].ien && nv->cq[i].irq_pending) {
-            uint32_t bit = nv->cq[i].irq_vec < 32 ? (1u << nv->cq[i].irq_vec) : 1u;
-            active |= bit;
+        for (uint32_t v = irqs & ~INTX; v; v &= v - 1) hv_pci_msix_notify(&nv->pci, (uint16_t)__builtin_ctz(v));
+        if (irqs & INTX) hv_pci_set_intx(&nv->pci, 0);
+    } else {
+        uint32_t active = 0;
+        pthread_mutex_lock(&nv->mu);
+        for (int i = 0; i < HV_NVME_MAX_QUEUES; i++) {
+            if (nv->cq[i].valid && nv->cq[i].ien && nv->cq[i].irq_pending) {
+                uint32_t bit = nv->cq[i].irq_vec < 32 ? (1u << nv->cq[i].irq_vec) : 1u;
+                active |= bit;
+            }
         }
+        active &= ~nv->intms;
+        pthread_mutex_unlock(&nv->mu);
+        hv_pci_set_intx(&nv->pci, active != 0);
     }
-    hv_pci_set_intx(&nv->pci, (active & ~nv->intms) != 0);
+    hv_dev_unlock(nv->m);
 }
 
-static void post_cqe(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, uint16_t cid, uint32_t dw0, uint16_t status_code) {
+/* The guest may look at the queue at any time, so the word with the phase bit
+   goes last, and all data the command wrote comes before it. */
+static void post_cqe(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, uint16_t cid, uint32_t dw0, uint16_t status_code,
+                     uint32_t *irqs) {
     HvNvmeCq *cq = &nv->cq[sq->cqid];
     if (!cq->valid || !cq->size) return;
 
@@ -123,7 +140,9 @@ static void post_cqe(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, uint16_t cid, uint
         .status = (uint16_t)((status_code << 1) | (cq->phase & 1)),
     };
     uint64_t cqe_pa = cq->pa + (uint64_t)cq->tail * 16u;
-    hv_phys_write(nv->m, cqe_pa, &cqe, 16);
+    hv_phys_write(nv->m, cqe_pa, &cqe, 12);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    hv_phys_write(nv->m, cqe_pa + 12, (const uint8_t *)&cqe + 12, 4);
 
     if (++cq->tail >= cq->size) {
         cq->tail = 0;
@@ -132,11 +151,7 @@ static void post_cqe(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, uint16_t cid, uint
 
     if (cq->ien) {
         cq->irq_pending = 1;
-        if (hv_pci_msix_enabled(&nv->pci)) {
-            hv_pci_msix_notify(&nv->pci, cq->irq_vec);
-        } else {
-            nvme_update_intx(nv);
-        }
+        *irqs |= cq->irq_vec < HV_NVME_MAX_QUEUES ? 1u << cq->irq_vec : INTX;
     }
 }
 
@@ -276,7 +291,15 @@ static uint16_t handle_get_log_page(HvNvme *nv, const NvmeCmd *cmd) {
     return nvme_dma_prp(nv, cmd->prp1, cmd->prp2, buf, bytes, 1) == 0 ? 0 : 0x0004;
 }
 
-static void process_admin_cmd(HvNvme *nv, HvNvmeSq *sq, const NvmeCmd *cmd) {
+/* With nv->mu, which it gives up while it waits. No transfer runs afterwards,
+   and none starts before the lock is released. */
+static void drain_transfers(HvNvme *nv) {
+    nv->hold++;
+    while (nv->busy) pthread_cond_wait(&nv->quiet, &nv->mu);
+    if (!--nv->hold && nv->waiting) pthread_cond_broadcast(&nv->work);
+}
+
+static void process_admin_cmd(HvNvme *nv, HvNvmeSq *sq, const NvmeCmd *cmd, uint32_t *irqs) {
     uint32_t dw0 = 0;
     uint16_t status = 0;
     if (getenv("HV_NVME_LOG"))
@@ -288,7 +311,11 @@ static void process_admin_cmd(HvNvme *nv, HvNvmeSq *sq, const NvmeCmd *cmd) {
     case 0x00: { /* Delete I/O Submission Queue */
         uint16_t qid = (uint16_t)(cmd->cdw10 & 0xffff);
         if (qid == 0 || qid >= HV_NVME_MAX_QUEUES) status = 0x0101; /* Invalid Queue Identifier */
-        else nv->sq[qid] = (HvNvmeSq){0};
+        else {
+            nv->sq[qid].valid = 0;
+            drain_transfers(nv);
+            nv->sq[qid] = (HvNvmeSq){0};
+        }
         break;
     }
     case 0x01: { /* Create I/O Submission Queue */
@@ -298,6 +325,7 @@ static void process_admin_cmd(HvNvme *nv, HvNvmeSq *sq, const NvmeCmd *cmd) {
         if (qid == 0 || qid >= HV_NVME_MAX_QUEUES || cqid == 0 || cqid >= HV_NVME_MAX_QUEUES || !nv->cq[cqid].valid) {
             status = 0x0101;
         } else {
+            drain_transfers(nv);
             nv->sq[qid] = (HvNvmeSq){.pa = cmd->prp1, .size = qsize, .cqid = cqid, .valid = 1};
         }
         break;
@@ -309,8 +337,9 @@ static void process_admin_cmd(HvNvme *nv, HvNvmeSq *sq, const NvmeCmd *cmd) {
         uint16_t qid = (uint16_t)(cmd->cdw10 & 0xffff);
         if (qid == 0 || qid >= HV_NVME_MAX_QUEUES) status = 0x0101;
         else {
+            drain_transfers(nv);
             nv->cq[qid] = (HvNvmeCq){0};
-            nvme_update_intx(nv);
+            *irqs |= INTX;
         }
         break;
     }
@@ -322,6 +351,7 @@ static void process_admin_cmd(HvNvme *nv, HvNvmeSq *sq, const NvmeCmd *cmd) {
         if (qid == 0 || qid >= HV_NVME_MAX_QUEUES) {
             status = 0x0101;
         } else {
+            drain_transfers(nv);
             nv->cq[qid] = (HvNvmeCq){.pa = cmd->prp1, .size = qsize, .irq_vec = iv, .phase = 1, .ien = ien, .valid = 1};
         }
         break;
@@ -365,15 +395,24 @@ static void process_admin_cmd(HvNvme *nv, HvNvmeSq *sq, const NvmeCmd *cmd) {
         break;
     }
 
-    post_cqe(nv, sq, 0, cmd->cid, dw0, status);
+    post_cqe(nv, sq, 0, cmd->cid, dw0, status, irqs);
 }
 
-static uint8_t *ensure_io_buf(HvNvme *nv, uint32_t bytes) {
-    if (bytes <= nv->io_buf_cap) return nv->io_buf;
-    uint8_t *nb = realloc(nv->io_buf, bytes);
+/* A command on its way: fetched under nv->mu, run without it, completed under it. */
+typedef struct NvmeWork {
+    NvmeCmd cmd;
+    uint16_t qid, status;
+    int transfer, direct;
+    uint32_t bytes; /* read or written, if all went well */
+    uint64_t host_ticks, ticks;
+} NvmeWork;
+
+static uint8_t *ensure_io_buf(HvNvmeScratch *s, uint32_t bytes) {
+    if (bytes <= s->io_buf_cap) return s->io_buf;
+    uint8_t *nb = realloc(s->io_buf, bytes);
     if (!nb) return NULL;
-    nv->io_buf = nb;
-    nv->io_buf_cap = bytes;
+    s->io_buf = nb;
+    s->io_buf_cap = bytes;
     return nb;
 }
 
@@ -388,21 +427,21 @@ static int nvme_lba_range(HvNvme *nv, const NvmeCmd *cmd, uint64_t *off, uint32_
     return 0;
 }
 
-/* nv->mu covers the complete transfer including DMA visibility, completions
-   and interrupts. Choose the buffered path only before any host I/O. */
-static uint16_t nvme_transfer(HvNvme *nv, const NvmeCmd *cmd, uint64_t *host_ticks) {
+/* Choose the buffered path only before any host I/O. */
+static uint16_t nvme_transfer(HvNvme *nv, HvNvmeScratch *s, NvmeWork *w) {
+    const NvmeCmd *cmd = &w->cmd;
     uint64_t off;
     uint32_t bytes;
     if (nvme_lba_range(nv, cmd, &off, &bytes) || bytes > NVME_MAX_XFER)
         return 0x0080; /* LBA Out of Range */
     int write_op = cmd->opc == 0x01;
-    HvNvmePlan *plan = nv->plan;
+    HvNvmePlan *plan = s->plan;
     if (plan && !cmd->fuse_psdt && !cmd->mptr &&
         nvme_plan(nv, cmd->prp1, cmd->prp2, bytes, plan)) {
         uint64_t done = 0;
         uint64_t start = mach_absolute_time();
         int rc = hv_disk_iov(nv->disk, off, plan->iov, plan->count, write_op, &done);
-        *host_ticks = mach_absolute_time() - start;
+        w->host_ticks = mach_absolute_time() - start;
         if (!write_op) {
             /* A short transfer can have updated a prefix of the guest
                buffers even on error. Invalidate exactly those pages before
@@ -416,59 +455,54 @@ static uint16_t nvme_transfer(HvNvme *nv, const NvmeCmd *cmd, uint64_t *host_tic
             }
         }
         if (rc || done != bytes) return 0x0004;
-        hv_perf_add(nv->m->perf, HV_PERF_IO_DIRECT_BYTES, bytes);
+        w->direct = 1;
     } else {
-        uint8_t *buf = ensure_io_buf(nv, bytes);
+        uint8_t *buf = ensure_io_buf(s, bytes);
         if (!buf) return 0x0004;
         if (write_op && nvme_dma_prp(nv, cmd->prp1, cmd->prp2, buf, bytes, 0)) return 0x0004;
         uint64_t start = mach_absolute_time();
         int rc = write_op ? hv_disk_write(nv->disk, off, buf, bytes)
                           : hv_disk_read(nv->disk, off, buf, bytes);
-        *host_ticks = mach_absolute_time() - start;
+        w->host_ticks = mach_absolute_time() - start;
         if (rc) return 0x0004;
         if (!write_op && nvme_dma_prp(nv, cmd->prp1, cmd->prp2, buf, bytes, 1)) return 0x0004;
     }
-    if (write_op) nv->wr_bytes += bytes;
-    else nv->rd_bytes += bytes;
-    hv_perf_add(nv->m->perf, write_op ? HV_PERF_IO_WRITE_BYTES : HV_PERF_IO_READ_BYTES, bytes);
+    w->bytes = bytes;
     return 0;
 }
 
-static void process_io_cmd(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, const NvmeCmd *cmd) {
-    uint16_t status = 0;
-
+/* Without any lock: other commands, devices and CPUs go on meanwhile. */
+static void run_io_cmd(HvNvme *nv, HvNvmeScratch *s, NvmeWork *w) {
+    const NvmeCmd *cmd = &w->cmd;
     if (cmd->nsid != 1 && cmd->nsid != 0xffffffffu) {
-        post_cqe(nv, sq, sqid, cmd->cid, 0, 0x000b);
+        w->status = 0x000b;
         return;
     }
 
     switch (cmd->opc) {
-    case 0x00: /* Flush */
-        if (hv_disk_flush(nv->disk) != 0) status = 0x0004;
+    case 0x00: /* Flush: covers what completed before it was submitted */
+        if (hv_disk_flush(nv->disk) != 0) w->status = 0x0004;
         break;
     case 0x01:   /* Write */
     case 0x02: { /* Read */
-        uint64_t start = mach_absolute_time(), host_ticks = 0;
-        status = nvme_transfer(nv, cmd, &host_ticks);
-        uint64_t elapsed = mach_absolute_time() - start;
-        hv_perf_add(nv->m->perf, HV_PERF_IO_COMMANDS, 1);
-        hv_perf_add(nv->m->perf, HV_PERF_IO_HOST_TICKS, host_ticks);
-        hv_perf_add(nv->m->perf, HV_PERF_IO_DMA_TICKS, elapsed - host_ticks);
-        if (status) hv_perf_add(nv->m->perf, HV_PERF_IO_ERRORS, 1);
+        uint64_t start = mach_absolute_time();
+        w->transfer = 1;
+        w->status = nvme_transfer(nv, s, w);
+        w->ticks = mach_absolute_time() - start;
         break;
     }
     case 0x08: { /* Write Zeroes */
+        static const uint8_t zero[65536];
         uint64_t off;
         uint32_t bytes;
         if (nvme_lba_range(nv, cmd, &off, &bytes)) {
-            status = 0x0080;
+            w->status = 0x0080;
             break;
         }
-        uint8_t zero[4096] = {0};
         while (bytes > 0) {
             uint32_t chunk = bytes < sizeof(zero) ? bytes : (uint32_t)sizeof(zero);
             if (hv_disk_write(nv->disk, off, zero, chunk) != 0) {
-                status = 0x0004;
+                w->status = 0x0004;
                 break;
             }
             off += chunk;
@@ -477,35 +511,152 @@ static void process_io_cmd(HvNvme *nv, HvNvmeSq *sq, uint16_t sqid, const NvmeCm
         break;
     }
     case 0x09: /* Dataset Management (TRIM / Deallocate) */
-        status = 0;
         break;
     default:
-        status = 0x0001; /* Invalid Command Opcode */
+        w->status = 0x0001; /* Invalid Command Opcode */
         break;
     }
-
-    post_cqe(nv, sq, sqid, cmd->cid, 0, status);
 }
 
-static void drain_sq(HvNvme *nv, uint16_t qid) {
+/* The rest runs under nv->mu. */
+
+static int io_pending(const HvNvme *nv, unsigned qid) {
+    const HvNvmeSq *sq = &nv->sq[qid];
+    const HvNvmeCq *cq = &nv->cq[sq->cqid];
+    /* A completion queue is full with one entry to spare. */
+    return sq->valid && sq->size && sq->head != sq->tail && cq->valid && cq->outstanding + 1u < cq->size;
+}
+
+static int any_io_pending(const HvNvme *nv) {
+    if (nv->hold) return 0;
+    for (unsigned q = 1; q < HV_NVME_MAX_QUEUES; q++)
+        if (io_pending(nv, q)) return 1;
+    return 0;
+}
+
+static int fetch_io(HvNvme *nv, unsigned qid, NvmeWork *w) {
     HvNvmeSq *sq = &nv->sq[qid];
-    if (!sq->valid || !sq->size) return;
-    int guard = 0;
-    while (sq->head != sq->tail && guard++ < 4096) {
-        NvmeCmd cmd;
-        uint64_t cmd_pa = sq->pa + (uint64_t)sq->head * 64u;
-        if (hv_phys_read(nv->m, cmd_pa, &cmd, 64) != 0) break;
-        if (++sq->head >= sq->size) sq->head = 0;
-        if (qid == 0) process_admin_cmd(nv, sq, &cmd);
-        else process_io_cmd(nv, sq, qid, &cmd);
+    memset(w, 0, sizeof *w);
+    if (hv_phys_read(nv->m, sq->pa + (uint64_t)sq->head * 64u, &w->cmd, 64) != 0) {
+        sq->tail = sq->head; /* no queue there: until the next doorbell */
+        return 0;
+    }
+    if (++sq->head >= sq->size) sq->head = 0;
+    w->qid = (uint16_t)qid;
+    nv->cq[sq->cqid].outstanding++;
+    nv->busy++;
+    return 1;
+}
+
+/* Each queue in turn. */
+static int fetch_any(HvNvme *nv, NvmeWork *w) {
+    if (nv->hold) return 0;
+    for (unsigned i = 0; i < HV_NVME_MAX_QUEUES - 1; i++) {
+        unsigned qid = 1 + (nv->next_queue + i) % (HV_NVME_MAX_QUEUES - 1);
+        if (!io_pending(nv, qid) || !fetch_io(nv, qid, w)) continue;
+        nv->next_queue = (uint16_t)qid; /* counts from 0, so this is the one after */
+        return 1;
+    }
+    return 0;
+}
+
+/* Called with nv->mu, returns with it. The queues cannot change while `busy`
+   counts this command, and that includes its interrupt. */
+static void run_fetched(HvNvme *nv, HvNvmeScratch *s, NvmeWork *w) {
+    pthread_mutex_unlock(&nv->mu);
+    run_io_cmd(nv, s, w);
+    pthread_mutex_lock(&nv->mu);
+    if (w->transfer) {
+        int write_op = w->cmd.opc == 0x01;
+        uint64_t *perf = nv->m->perf;
+        if (write_op) nv->wr_bytes += w->bytes;
+        else nv->rd_bytes += w->bytes;
+        hv_perf_add(perf, write_op ? HV_PERF_IO_WRITE_BYTES : HV_PERF_IO_READ_BYTES, w->bytes);
+        if (w->direct) hv_perf_add(perf, HV_PERF_IO_DIRECT_BYTES, w->bytes);
+        hv_perf_add(perf, HV_PERF_IO_COMMANDS, 1);
+        hv_perf_add(perf, HV_PERF_IO_HOST_TICKS, w->host_ticks);
+        hv_perf_add(perf, HV_PERF_IO_DMA_TICKS, w->ticks - w->host_ticks);
+        if (w->status) hv_perf_add(perf, HV_PERF_IO_ERRORS, 1);
+    }
+    uint32_t irqs = 0;
+    post_cqe(nv, &nv->sq[w->qid], w->qid, w->cmd.cid, 0, w->status, &irqs);
+    pthread_mutex_unlock(&nv->mu);
+    nvme_raise(nv, irqs);
+    pthread_mutex_lock(&nv->mu);
+    if (!--nv->busy && (nv->hold || nv->settling)) pthread_cond_broadcast(&nv->quiet);
+}
+
+static void *nvme_worker(void *arg) {
+    HvNvmeScratch *s = arg;
+    HvNvme *nv = s->nv;
+#ifdef __APPLE__
+    /* The guest waits for these, and they use hardly any CPU time. */
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+    pthread_mutex_lock(&nv->mu);
+    for (;;) {
+        NvmeWork w;
+        if (fetch_any(nv, &w)) {
+            if (nv->waiting && any_io_pending(nv)) pthread_cond_signal(&nv->work);
+            run_fetched(nv, s, &w);
+            continue;
+        }
+        if (nv->stopping) break;
+        nv->waiting++;
+        pthread_cond_wait(&nv->work, &nv->mu);
+        nv->waiting--;
+    }
+    pthread_mutex_unlock(&nv->mu);
+    return NULL;
+}
+
+/* Over sooner than a worker would wake up. */
+static int is_brief(const NvmeCmd *cmd) {
+    switch (cmd->opc) {
+    case 0x00: return hv_knob[HV_K_FLUSH] == 1;
+    case 0x01: case 0x02: case 0x08: return (cmd->cdw12 & 0xffff) < 32; /* 16 KB */
+    default: return 1;
     }
 }
 
-static void nvme_reset_ctrl(HvNvme *nv) {
+/* New commands. A short one with nothing else going on runs here, on the CPU
+   that will want its result next. The rest goes to the workers, which run
+   several at once and leave the CPU to other threads. */
+static void submit_io(HvNvme *nv, unsigned qid) {
+    HvNvmeSq *sq = &nv->sq[qid];
+    NvmeWork w;
+    if (!nv->workers) {
+        while (!nv->busy && fetch_any(nv, &w)) run_fetched(nv, &nv->scratch[0], &w);
+        return;
+    }
+    if (!nv->busy && !nv->hold && io_pending(nv, qid) && !nv->cq[sq->cqid].outstanding &&
+        (sq->head + 1u) % sq->size == sq->tail &&
+        hv_phys_read(nv->m, sq->pa + (uint64_t)sq->head * 64u, &w.cmd, 64) == 0 && is_brief(&w.cmd) &&
+        fetch_io(nv, qid, &w))
+        run_fetched(nv, &nv->scratch[0], &w);
+    if (nv->waiting && any_io_pending(nv)) pthread_cond_signal(&nv->work);
+}
+
+static void submit_admin(HvNvme *nv, uint32_t *irqs) {
+    HvNvmeSq *sq = &nv->sq[0];
+    if (nv->admin_running) return; /* it will get here */
+    nv->admin_running = 1;
+    while (sq->valid && sq->size && sq->head != sq->tail) {
+        NvmeCmd cmd;
+        if (hv_phys_read(nv->m, sq->pa + (uint64_t)sq->head * 64u, &cmd, 64) != 0) break;
+        if (++sq->head >= sq->size) sq->head = 0;
+        process_admin_cmd(nv, sq, &cmd, irqs);
+    }
+    nv->admin_running = 0;
+}
+
+static void nvme_reset_ctrl(HvNvme *nv, uint32_t *irqs) {
+    for (int i = 0; i < HV_NVME_MAX_QUEUES; i++) nv->sq[i].valid = 0;
+    drain_transfers(nv);
     memset(nv->sq, 0, sizeof nv->sq);
     memset(nv->cq, 0, sizeof nv->cq);
     nv->csts = 0;
-    nvme_update_intx(nv);
+    *irqs |= INTX;
 }
 
 static void nvme_enable_ctrl(HvNvme *nv) {
@@ -558,6 +709,7 @@ static void nvme_bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t val, uns
     if (getenv("HV_NVME_LOG") && off < 0x1000)
         fprintf(stderr, "nvme[%d] bar_write %03llx (%u) = %llx\n",
                 d->slot, (unsigned long long)off, size, (unsigned long long)val);
+    uint32_t irqs = 0;
     pthread_mutex_lock(&nv->mu);
 
     if (off >= 0x1000 && off < 0x1000 + HV_NVME_MAX_QUEUES * 8) {
@@ -568,19 +720,30 @@ static void nvme_bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t val, uns
             if (!is_cq) {
                 if (nv->sq[qid].valid && nv->sq[qid].size) {
                     nv->sq[qid].tail = (uint16_t)(val % nv->sq[qid].size);
-                    drain_sq(nv, qid);
+                    if (qid) submit_io(nv, qid);
+                    else submit_admin(nv, &irqs);
                 }
             } else {
-                if (nv->cq[qid].valid && nv->cq[qid].size) {
-                    nv->cq[qid].head = (uint16_t)(val % nv->cq[qid].size);
-                    if (nv->cq[qid].head == nv->cq[qid].tail) {
-                        nv->cq[qid].irq_pending = 0;
-                        nvme_update_intx(nv);
+                HvNvmeCq *cq = &nv->cq[qid];
+                if (cq->valid && cq->size) {
+                    uint16_t head = (uint16_t)(val % cq->size);
+                    uint16_t taken = (uint16_t)((head + cq->size - cq->head) % cq->size);
+                    cq->head = head;
+                    cq->outstanding -= taken < cq->outstanding ? taken : cq->outstanding;
+                    if (cq->head == cq->tail && cq->irq_pending) {
+                        cq->irq_pending = 0;
+                        if (!hv_pci_msix_enabled(&nv->pci)) irqs |= INTX;
+                    }
+                    /* There may be room again for what had to wait. */
+                    if (any_io_pending(nv)) {
+                        if (!nv->workers) submit_io(nv, qid);
+                        else if (nv->waiting) pthread_cond_signal(&nv->work);
                     }
                 }
             }
         }
         pthread_mutex_unlock(&nv->mu);
+        nvme_raise(nv, irqs);
         return;
     }
 
@@ -595,22 +758,23 @@ static void nvme_bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t val, uns
     switch (off & ~3ull) {
     case 0x0c: /* INTMS */
         nv->intms |= w;
-        nvme_update_intx(nv);
+        irqs |= INTX;
         break;
     case 0x10: /* INTMC */
         nv->intms &= ~w;
-        nvme_update_intx(nv);
+        irqs |= INTX;
         break;
     case 0x14: { /* CC */
         uint32_t old_cc = nv->cc;
-        nv->cc = w;
+        __atomic_store_n(&nv->cc, w, __ATOMIC_RELAXED);
         if (!(old_cc & 1) && (w & 1)) {
             nvme_enable_ctrl(nv);
         } else if ((old_cc & 1) && !(w & 1)) {
-            nvme_reset_ctrl(nv);
+            nvme_reset_ctrl(nv, &irqs);
         }
         uint32_t shn = (w >> 14) & 3;
         if (shn != 0) {
+            drain_transfers(nv);
             hv_disk_flush(nv->disk);
             nv->csts = (nv->csts & ~(3u << 2)) | (2u << 2); /* SHST = 2 (shutdown complete) */
         }
@@ -625,21 +789,28 @@ static void nvme_bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t val, uns
     }
 
     pthread_mutex_unlock(&nv->mu);
+    nvme_raise(nv, irqs);
 }
 
 HvNvme *hv_nvme_create(HvMachine *m, HvPcie *bus, HvDisk *disk, const char *serial) {
     /* A single allocation keeps planner lifetime identical to the controller.
-       HV_NVME_DIRECT=0 selects buffered transfers for paired tests. */
-    typedef struct { HvNvme controller; HvNvmePlan plan; } Controller;
-    const char *direct = getenv("HV_NVME_DIRECT");
+       HV_NVME_DIRECT=0 selects buffered transfers and HV_NVME_THREADS=0 the
+       submitting CPU for all of them, for paired tests. */
+    typedef struct { HvNvme controller; HvNvmePlan plan[1 + HV_NVME_WORKERS]; } Controller;
+    const char *direct = getenv("HV_NVME_DIRECT"), *threads = getenv("HV_NVME_THREADS");
     Controller *storage = calloc(1, sizeof *storage);
     if (!storage) return NULL;
     HvNvme *nv = &storage->controller;
-    if (!direct || atoi(direct)) nv->plan = &storage->plan;
+    for (int i = 0; i <= HV_NVME_WORKERS; i++) {
+        nv->scratch[i].nv = nv;
+        if (!direct || atoi(direct)) nv->scratch[i].plan = &storage->plan[i];
+    }
     nv->m = m;
     nv->disk = disk;
     if (serial) snprintf(nv->serial, sizeof nv->serial, "%s", serial);
     pthread_mutex_init(&nv->mu, NULL);
+    pthread_cond_init(&nv->work, NULL);
+    pthread_cond_init(&nv->quiet, NULL);
 
     /* CAP: MQES=1023, CQR=1, TO=20, DSTRD=0, CSS=1 (NVM), MPSMIN=0 (4KB), MPSMAX=4 (64KB) */
     nv->cap = 1023ull | (1ull << 16) | (20ull << 24) | (1ull << 37) | (0ull << 48) | (4ull << 52);
@@ -656,6 +827,39 @@ HvNvme *hv_nvme_create(HvMachine *m, HvPcie *bus, HvDisk *disk, const char *seri
     nv->pci.opaque = nv;
     nv->pci.bar_read = nvme_bar_read;
     nv->pci.bar_write = nvme_bar_write;
+    nv->pci.self_locked = 1;
     hv_pcie_attach(bus, &nv->pci);
+    int want = threads ? atoi(threads) : HV_NVME_WORKERS;
+    while (nv->workers < want && nv->workers < HV_NVME_WORKERS) {
+        HvNvmeScratch *s = &nv->scratch[1 + nv->workers];
+        if (pthread_create(&s->thread, NULL, nvme_worker, s) != 0) break;
+        nv->workers++;
+    }
     return nv;
+}
+
+void hv_nvme_quiesce(HvNvme *nv) {
+    pthread_mutex_lock(&nv->mu);
+    nv->settling++;
+    while (nv->busy || (nv->workers && any_io_pending(nv))) {
+        if (nv->waiting) pthread_cond_signal(&nv->work);
+        pthread_cond_wait(&nv->quiet, &nv->mu);
+    }
+    nv->settling--;
+    pthread_mutex_unlock(&nv->mu);
+}
+
+void hv_nvme_stop(HvNvme *nv) {
+    pthread_mutex_lock(&nv->mu);
+    int workers = nv->workers;
+    nv->stopping = 1;
+    pthread_cond_broadcast(&nv->work);
+    pthread_mutex_unlock(&nv->mu);
+    for (int i = 1; i <= workers; i++) pthread_join(nv->scratch[i].thread, NULL);
+    nv->workers = 0;
+    for (int i = 0; i <= HV_NVME_WORKERS; i++) {
+        free(nv->scratch[i].io_buf);
+        nv->scratch[i].io_buf = NULL;
+        nv->scratch[i].io_buf_cap = 0;
+    }
 }

@@ -37,6 +37,7 @@ typedef struct HvPciDev {
     HvPciMsixEntry msix_table[HV_PCI_MAX_MSIX];
 
     void *opaque;
+    int self_locked;          /* its BAR handlers take their own lock and are called without the device lock */
     uint64_t (*bar_read)(struct HvPciDev *d, int bar, uint64_t off, unsigned size);
     void (*bar_write)(struct HvPciDev *d, int bar, uint64_t off, uint64_t v, unsigned size);
     void (*on_config_write)(struct HvPciDev *d);

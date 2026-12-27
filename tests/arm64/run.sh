@@ -51,7 +51,7 @@ clang "${flags[@]}" tests/arm64/nvme_bench.c "${storage[@]}" "${objs[@]}" -no-pi
 if [[ ${REFERENCE_ONLY:-0} == 1 ]]; then exit 0; fi
 clang "${flags[@]}" -DTEST_CPU=1 tests/wddm/aperture.c "${objs[@]}" -no-pie -ldl -lm -o "$b/cpu_aperture"
 clang "${flags[@]}" tests/arm64/iov_test.c host/disk.c "${objs[@]}" -Wl,--wrap=pread,--wrap=pwrite,--wrap=preadv,--wrap=pwritev -no-pie -ldl -lm -o "$b/iov"
-clang "${flags[@]}" tests/arm64/nvme_test.c "${storage[@]}" "${objs[@]}" -no-pie -ldl -lm -o "$b/nvme"
+clang "${flags[@]}" tests/arm64/nvme_test.c "${storage[@]}" "${objs[@]}" -Wl,--wrap=hv_disk_iov -no-pie -ldl -lm -o "$b/nvme"
 for name in cache fault compile burst plan chase asid aperture; do
     clang "${flags[@]}" "tests/arm64/${name}_test.c" "${objs[@]}" -no-pie -ldl -lm -o "$b/$name"
 done

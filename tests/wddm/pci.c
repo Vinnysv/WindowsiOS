@@ -26,6 +26,9 @@ int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
     return 0;
 }
 
+void hv_dev_lock(HvMachine *m) { CHECK(m == &machine); }
+void hv_dev_unlock(HvMachine *m) { CHECK(m == &machine); }
+
 void hv_gpu_bar_update(HvMachine *m, uint64_t base, int enabled) {
     CHECK(m == &machine);
     CHECK(enabled ? base && !(base & (HV_GPU_WINDOW_BYTES - 1)) : !base);
