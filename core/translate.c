@@ -116,6 +116,7 @@ typedef struct {
     Ool ool[MAX_OOL];
     uint32_t nool;
     struct { uint32_t slot, at, flags, stub, cond_at; uint64_t target; uint8_t cold, stub_cold, has_cond; } site[MAX_OOL]; /* chainable exits: their slot, the B chaining patches, its stub, where to; the hot part's conditional branch to it if chaining may patch that too */
+    uint32_t reach;     /* guest words from the block's start that it was made from */
     int site_direct;    /* the exit just written needs nothing done before its B: no check, no restores */
     uint32_t nsite;
     uint32_t pool_at;    /* where the literal pool is, in the cold part */
@@ -2502,6 +2503,8 @@ static void profile_event(Emit *e, unsigned counter, int scratch) {
 
 /* A guarded loop emits a fast prefix followed by ordinary code for a miss.
    A control-flow region consumes the complete block and its terminator. */
+enum { LOOP_INSNS_MAX = 32 };
+_Static_assert(AFFINE_LIMIT <= LOOP_INSNS_MAX, "the longest loop compiled ahead of its block");
 static unsigned loop_prefix(Emit *e, const uint32_t *code, unsigned max) {
     if (!max || e->nogroup != 2 || e->no_ijc || e->m->trace || e->slow_mem ||
         e->flat || check_exits_always() || e->m->jit.capacity < 4096) return 0;
@@ -2564,6 +2567,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     e->m = m;
     e->nogroup = nogroup;
     e->u_live = e->u_prev = 0;
+    e->reach = 0;
 
     /* No prologue: hv_enter, chained exits and the indirect-branch cache all
        enter with guest x0 and x1 live. */
@@ -2573,6 +2577,10 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     uint32_t i = loop_prefix(e,code,max);
     int ended = i != 0;
     if (nogroup != 2) stream_loop(e,code,max);
+    /* A loop's fast version can hold more than the block that follows it, but no
+       loop is longer than this. (Groups are planned ahead too, which can only
+       make their check too strict.) */
+    if (e->n) e->reach = max < LOOP_INSNS_MAX ? max : LOOP_INSNS_MAX;
     /* A streaming loop enters its miss path at every new page. Keep its
        native refill and retry rather than interpreting a whole vector run. */
     if (!ended && e->n) e->passes &= ~OPT_COMPACT;
@@ -2614,6 +2622,7 @@ static int translate_emit(HvMachine *m, HvBlock *b, const uint32_t *code, uint32
     if(e->resident) commit_registers(e);
     if (!ended) put_branch_exit(e, b->va + 4ull * i, 1);
     b->ninsns = i;
+    b->reach = e->reach > i ? e->reach : i;
     uint32_t inline_words = e->n;
     if (e->ngrp && emit_group_copies(e, code, b->va, i) != 0) return -1;
     cold_on(e);
@@ -2736,10 +2745,14 @@ int hv_translate_place(HvMachine *m, HvBlock *b) {
     hv_jit_finish(&m->jit, dst, e->nhot);
     b->code = dst;
     b->placed_words = e->nhot + e->ncold;
+    b->slots = 0;
+    if (e->nsite >= MAX_OOL) b->reach = 0; /* an exit may be missing from the list */
     for (uint32_t k = 0; k < e->nsite; k++) {
         m->slot_site[e->site[k].slot] = (e->site[k].cold ? cold : dst) + e->site[k].at;
         m->slot_stub[e->site[k].slot] = (e->site[k].stub_cold ? cold : dst) + e->site[k].stub;
         m->slot_cond[e->site[k].slot] = e->site[k].has_cond ? dst + e->site[k].cond_at : NULL;
+        m->slot_next[e->site[k].slot] = b->slots;
+        b->slots = e->site[k].slot + 1;
     }
     return 0;
 }

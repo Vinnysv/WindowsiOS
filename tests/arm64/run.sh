@@ -54,7 +54,7 @@ if [[ ${REFERENCE_ONLY:-0} == 1 ]]; then exit 0; fi
 clang "${flags[@]}" -DTEST_CPU=1 tests/wddm/aperture.c "${objs[@]}" -no-pie -ldl -lm -o "$b/cpu_aperture"
 clang "${flags[@]}" tests/arm64/iov_test.c host/disk.c "${objs[@]}" -Wl,--wrap=pread,--wrap=pwrite,--wrap=preadv,--wrap=pwritev -no-pie -ldl -lm -o "$b/iov"
 clang "${flags[@]}" tests/arm64/nvme_test.c "${storage[@]}" "${objs[@]}" -Wl,--wrap=hv_disk_iov -no-pie -ldl -lm -o "$b/nvme"
-for name in cache fault compile burst plan chase asid aperture; do
+for name in cache fault compile patch burst plan chase asid aperture; do
     clang "${flags[@]}" "tests/arm64/${name}_test.c" "${objs[@]}" -no-pie -ldl -lm -o "$b/$name"
 done
 for name in counted_fault split_fault vector_fault; do
@@ -79,6 +79,7 @@ HV_TEST_EL0=1 HV_DENSE_READ=1 HV_GROUPS=0 run_suite mem
 HV_CODE_BANKS=0 run_suite cache
 HV_CODE_BANKS=1 run_suite cache
 run_suite compile
+run_suite patch
 HV_REQUIRE_BURST=1 run_suite burst
 for layout in 0 1; do
     echo "== dense read $layout"

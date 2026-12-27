@@ -16,7 +16,9 @@ enum {
     HV_PERF_IO_DIRECT_BYTES, HV_PERF_IO_HOST_TICKS, HV_PERF_IO_DMA_TICKS,
     HV_PERF_IO_ERRORS, HV_PERF_IO_COMMANDS, HV_PERF_KERNEL_LOCAL,
     HV_PERF_DEV_WAITS, HV_PERF_DEV_WAIT_TICKS, HV_PERF_DEV_WAIT_LONGEST,
-    HV_PERF_SLEEPS, HV_PERF_WAKE_TICKS, HV_PERF_SPIN_HITS, HV_PERF_SPIN_TICKS, HV_PERF_COUNT
+    HV_PERF_SLEEPS, HV_PERF_WAKE_TICKS, HV_PERF_SPIN_HITS, HV_PERF_SPIN_TICKS,
+    HV_PERF_CODE_DROPS, HV_PERF_CODE_SPARED, HV_PERF_CODE_REVIVED, HV_PERF_CODE_MADE,
+    HV_PERF_GPU_BATCHES, HV_PERF_GPU_TICKS, HV_PERF_GPU_LONGEST, HV_PERF_COUNT
 };
 
 static inline void hv_perf_add(uint64_t *p, unsigned k, uint64_t n) {
@@ -32,6 +34,12 @@ typedef struct HvRam {
     uint8_t *code_pages; /* one byte per 16 KB page: a translated block came from here (2^pages_log2 of them) */
     uint32_t pages_log2;
     uint32_t *page_gen;  /* per page: bumped to invalidate the blocks translated from it */
+    /* While a page is code: its 64-byte lines that translations were made from,
+       and the writes to its other lines since. A write that misses them leaves
+       the translations alone. */
+    uint64_t *code_lines;
+    uint16_t *code_writes;
+    uint32_t *xhead;     /* per page: first exit from another page chained into it (slot + 1), then HvMachine.xnext */
     /* Per page and CPU: up to three TLB entries (slot << 2 | table, plus 1;
        16 bits each) that mapped the page writable, or HV_WHINT_MANY when there
        were more. When the page becomes code only those are dropped, not a whole
@@ -61,6 +69,11 @@ typedef struct HvBlock {
     struct HvBlock *next;
     uint32_t maker;      /* the CPU that translated it (index + 1; 0: not a CPU, as in tests) */
     uint32_t placed_words; /* hot code, cold code and literals, excluding chunk slack */
+    /* Guest words the translation depends on, from va, and their hash. When its
+       page changed but these did not, the block is good again (revive() in
+       dispatch.c). 0: never. Its chainable exits start at slots - 1, then slot_next. */
+    uint32_t reach, slots;
+    uint64_t src_hash;
 } HvBlock;
 
 #define HV_BLOCK_EL1   1u        /* translated for EL1 (selects tlb[1]) */
@@ -287,9 +300,11 @@ typedef struct HvMachine {
     /* Exits to another page (see put_branch_exit): the host addend the target
        page's TLB entry must hold for the exit to go straight to the chained
        block (0: a same-page exit), and once chained, the target's physical page
-       (| 1) so that invalidating its code can unchain it. xchained lists them. */
+       (| 1) so that invalidating its code can unchain it. Those into one page are
+       a list, HvRam.xhead then xnext (slot + 1, 0 at the end). */
     uint64_t *slot_xa, *slot_xpa;
-    uint32_t *xchained, nxchained;
+    uint32_t *xnext, nxchained;
+    uint32_t *slot_next;     /* the next exit of the same block (slot + 1, 0 at the end) */
     uint32_t nslots;
     HvCpu *cpu;              /* CPU 0: the one that polls devices */
     HvCpu *cpus[HV_MAX_CPUS]; /* every CPU, so device and invalidation code can ask them to leave */
@@ -370,6 +385,10 @@ extern uint64_t *hv_smc_last;
 extern uint64_t hv_smc_pages, hv_smc_cpu, hv_smc_dma;
 /* A device wrote guest memory directly: translations made from it are out of date. Any thread. */
 void hv_dma_written(HvMachine *m, uint64_t pa, uint64_t len);
+/* The same by offset into r, for any write of guest RAM that misses the TLB. */
+void hv_code_written(HvMachine *m, HvRam *r, uint64_t off, uint64_t len);
+/* The 64-byte lines of a page that len bytes at off touch. */
+uint64_t hv_code_line_mask(uint64_t off, uint64_t len);
 HvMmio *hv_mmio_lookup(HvMachine *m, uint64_t pa);
 /* Host pointer for `len` bytes of guest RAM at pa, or NULL. */
 void *hv_phys_ptr(HvMachine *m, uint64_t pa, uint64_t len);

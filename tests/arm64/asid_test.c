@@ -138,6 +138,7 @@ static void correctness(void) {
     select_user(1);
     unsigned pg = frame(0, PROBE);
     machine.main_ram->code_pages[pg] = 1;
+    machine.main_ram->code_lines[pg] = 1;
     hv_tlb_protect_code_page(&cpu, machine.main_ram, pg);
     select_user(0);
     present(0, PROBE, 1);

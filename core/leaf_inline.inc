@@ -47,5 +47,7 @@ static unsigned inline_leaf(Emit *e, const uint32_t *code, unsigned left) {
     put_const_to(e, 30, e->cur_pc + 4);
     for (unsigned i = 0; i < n; i++) translate_one(e, body[i], target + 4ull * i);
     if (e->resident) commit_registers(e);
+    unsigned end = e->cur_i + start + n + 1;
+    if (e->reach < end) e->reach = end;
     return 1; /* Consume just BL. Continue translating at its return PC. */
 }

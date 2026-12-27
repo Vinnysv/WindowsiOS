@@ -34,6 +34,22 @@ static int bank_admit(HvMachine *m, const HvBlock *b) {
    slot changes address. Remove data-only links from long-lived code to
    recyclable code. All direct links from the retained bank stay inside
    that bank by construction (hv_bank_can_patch). */
+static void link_incoming(HvMachine *m, uint32_t slot, uint64_t page_pa) {
+    HvRam *r = hv_ram_lookup(m, page_pa);
+    uint32_t *head = &r->xhead[(page_pa - r->pa) >> HV_TLB_PAGE_BITS];
+    m->xnext[slot] = *head;
+    *head = slot + 1;
+    m->nxchained++;
+}
+
+/* No exit is chained into another page any more. */
+static void forget_incoming(HvMachine *m) {
+    if (m->nxchained)
+        for (int i = 0; i < m->nram; i++)
+            memset(m->ram[i].xhead, 0, ((m->ram[i].size + (1u << HV_TLB_PAGE_BITS) - 1) >> HV_TLB_PAGE_BITS) * sizeof *m->ram[i].xhead);
+    m->nxchained = 0;
+}
+
 static void bank_prune_links(HvMachine *m) {
     uint32_t end = m->bank_next_slot < m->max_slots ? m->bank_next_slot : m->max_slots;
     for (uint32_t i = m->bank_first_slot; i < end; i++) {
@@ -43,13 +59,9 @@ static void bank_prune_links(HvMachine *m) {
         }
     }
     /* Cross-page links into the surviving bank remain subject to page
-       invalidation. The incoming-link list must only name live slots. */
-    uint32_t n = 0;
-    for (uint32_t i = 0; i < m->nxchained; i++) {
-        uint32_t slot = m->xchained[i];
-        if (slot >= m->bank_first_slot && m->slot_xpa[slot]) m->xchained[n++] = slot;
-    }
-    m->nxchained = n;
+       invalidation. The incoming-link lists must only name live slots. */
+    for (uint32_t i = m->bank_first_slot; i < end; i++)
+        if (m->slot_xpa[i]) link_incoming(m, i, m->slot_xpa[i] & ~1ull);
 }
 
 static void bank_collect(HvMachine *m) {
@@ -60,6 +72,7 @@ static void bank_collect(HvMachine *m) {
     m->bank_first_slot = m->max_slots - m->max_slots / 4;
     m->jit.limit = (size_t)(m->bank_jit.base - m->jit.base);
     memset(m->bank_history, 0, sizeof m->bank_history);
+    forget_incoming(m);
     int n = 0;
     for (int i = 0; i < m->nblocks; i++) {
         const HvBlock *b = &m->blocks[i];
@@ -77,7 +90,6 @@ static void bank_collect(HvMachine *m) {
         m->bank_closed = 0;
         m->bank_next_slot = m->bank_first_slot;
         __atomic_store_n(&m->bank_jit.used, 0, __ATOMIC_RELAXED);
-        m->nxchained = 0;
     } else {
         m->bank_age++;
         bank_prune_links(m);
@@ -120,7 +132,7 @@ static void reset_blocks(HvMachine *m, int capacity) {
         return;
     }
     m->nblocks = 0;
-    m->nxchained = 0;
+    forget_incoming(m);
     m->bank_age = m->bank_closed = 0;
     m->bank_first_slot = m->bank_next_slot = m->max_slots;
     __atomic_store_n(&m->bank_jit.used, 0, __ATOMIC_RELAXED);
@@ -245,6 +257,68 @@ static HvBlock *compile_block(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t fla
                               const uint32_t *code, uint32_t avail, HvRam *ram, uint64_t pg,
                               uint32_t gen, uint32_t h, int contended);
 
+static uint64_t source_hash(const uint32_t *code, uint32_t n) {
+    uint64_t h = 0x9e3779b97f4a7c15ull ^ n;
+    for (uint32_t i = 0; i < n; i++) {
+        h = (h ^ code[i]) * 0xd6e8feb86659fd93ull;
+        h ^= h >> 32;
+    }
+    return h;
+}
+
+/* These words are code now: a write to them drops the page (hv_code_written).
+   Look at them after this, not before. */
+static void mark_source(HvRam *ram, uint64_t pg, uint64_t pa, uint32_t words) {
+    uint64_t mask = hv_code_line_mask(pa & ((1u << HV_TLB_PAGE_BITS) - 1), 4ull * words);
+    if (~__atomic_load_n(&ram->code_lines[pg], __ATOMIC_RELAXED) & mask)
+        __atomic_fetch_or(&ram->code_lines[pg], mask, __ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+}
+
+/* A write drops every block of its page, though it seldom changes more than one
+   (programs that generate code keep adding and patching it). Take back an old
+   block if the code it was made from is still there. Its exits to blocks of the
+   same page are undone: those may not be. Exits to other pages are kept right by
+   hv_invalidate_code, and nothing leads here but lookups. */
+static HvBlock *revive(HvCpu *cpu, uint32_t h, uint64_t va, uint64_t pa, uint32_t flags,
+                       const uint32_t *code, uint32_t avail, HvRam *ram, uint64_t pg, uint32_t gen) {
+    HvMachine *m = cpu->m;
+    static int on = -1;
+    if (on < 0) on = !getenv("HV_CODE_REVIVE") || atoi(getenv("HV_CODE_REVIVE"));
+    if (!on || m->trace || m->gen_checks || m->stop_hook) return NULL;
+    HvBlock *b = __atomic_load_n(&m->hash[h], __ATOMIC_ACQUIRE);
+    for (; b; b = __atomic_load_n(&b->next, __ATOMIC_ACQUIRE)) {
+        if (b->va != va || b->pa != pa || b->flags != flags || !b->reach || b->reach > avail) continue;
+        mark_source(ram, pg, pa, b->reach);
+        if (source_hash(code, b->reach) == b->src_hash) break;
+    }
+    if (!b) return NULL;
+    pthread_mutex_lock(&m->tr_mu);
+    HvBlock *now = find(m, h, va, pa, flags, gen);
+    if (now || cache_reset_pending(m) || gen != __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&m->tr_mu);
+        return now;
+    }
+    for (uint32_t next = b->slots; next; next = m->slot_next[next - 1]) {
+        uint32_t idx = next - 1, *site = m->slot_site[idx], *cond = m->slot_cond[idx];
+        if (m->slot_xa[idx] || !__atomic_load_n(&m->slots[idx], __ATOMIC_RELAXED)) continue;
+        __atomic_store_n(&m->slots[idx], 0, __ATOMIC_RELEASE);
+        if (!site) continue;
+        uint32_t insn = 0x14000000u | (uint32_t)((m->slot_stub[idx] - site) & 0x3ffffff);
+        hv_jit_write(&m->jit, site, &insn, 4);
+        hv_jit_finish(&m->jit, site, 1);
+        if (!cond) continue;
+        insn = *cond;
+        hv_branch_retarget(&insn, site - cond); /* where it went as emitted, so it reaches */
+        hv_jit_write(&m->jit, cond, &insn, 4);
+        hv_jit_finish(&m->jit, cond, 1);
+    }
+    __atomic_store_n(&b->gen, gen, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&m->tr_mu);
+    hv_perf_add(cpu->pc_state->perf, HV_PERF_CODE_REVIVED, 1);
+    return b;
+}
+
 static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags,
                        const uint32_t *code, uint32_t avail, int *retry) {
     HvMachine *m = cpu->m;
@@ -304,6 +378,7 @@ static HvBlock *lookup(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t flags,
         b = find(m, h, va, pa, flags, gen);
         if (b) cpu->pc_state->compile_saved++;
     }
+    if (!b && !cache_reset_pending(m)) b = revive(cpu, h, va, pa, flags, code, avail, ram, pg, gen);
     if (!b && !cache_reset_pending(m) && gen == __atomic_load_n(&ram->page_gen[pg], __ATOMIC_ACQUIRE))
         b = compile_block(cpu, va, pa, flags, code, avail, ram, pg, gen, h, contended);
     if (claim) __atomic_store_n(claim, 0, __ATOMIC_RELEASE);
@@ -324,6 +399,12 @@ static HvBlock *compile_block(HvCpu *cpu, uint64_t va, uint64_t pa, uint32_t fla
     HvBlock nb = {.va = va, .pa = pa, .flags = flags, .gen = gen, .ram = ram, .pg = pg, .maker = cpu->index + 1, .jit_gen = __atomic_load_n(&m->jit_gen, __ATOMIC_SEQ_CST)};
     nb.bank = bank_admit(m, &nb);
     uint64_t t0 = mach_absolute_time();
+    /* From a copy: what is hashed and checked below is what was translated. */
+    uint32_t source[HV_MAX_BLOCK_INSNS];
+    if (avail > HV_MAX_BLOCK_INSNS) avail = HV_MAX_BLOCK_INSNS;
+    memcpy(source, code, avail * sizeof *source);
+    const uint32_t *memory = code;
+    code = source;
 retry_placement:
     if (hv_translate_emit(m, &nb, code, avail) != 0) {
         profile_add(cpu, HV_PROF_TRANSLATE_TICKS, mach_absolute_time() - t0);
@@ -334,6 +415,14 @@ retry_placement:
         m->stats.translate_ticks += mach_absolute_time() - t0;
         m->stats.translated_insns += nb.ninsns;
     }
+    mark_source(ram, pg, pa, nb.reach);
+    if (memcmp(source, memory, nb.reach * sizeof *source)) {
+        profile_add(cpu, HV_PROF_TRANSLATE_TICKS, mach_absolute_time() - t0);
+        hv_invalidate_code(m, pa); /* written meanwhile: the caller sees the new generation */
+        return NULL;
+    }
+    nb.src_hash = source_hash(source, nb.reach);
+    __atomic_store_n(&ram->code_writes[pg], 0, __ATOMIC_RELAXED);
     /* If the owner finished during our speculative emission, leave its
        executable copy in place and avoid writing a second one. */
     if (contended && (b = find(m, h, va, pa, flags, gen))) {
@@ -395,9 +484,11 @@ retry_placement:
         seen_vapa[hp >> 6] |= 1ull << (hp & 63);
     }
     m->nblocks++;
+    hv_perf_add(cpu->pc_state->perf, HV_PERF_CODE_MADE, 1);
     for (HvBlock **pp = &m->hash[h]; *pp;) {
         HvBlock *cur = *pp;
-        if (__atomic_load_n(&cur->ram->page_gen[cur->pg], __ATOMIC_RELAXED) != cur->gen)
+        /* Its predecessor. Other stale blocks may be good again (revive). */
+        if (cur->va == va && cur->pa == pa && cur->flags == flags)
             __atomic_store_n(pp, cur->next, __ATOMIC_RELEASE);
         else
             pp = &cur->next;
@@ -998,7 +1089,7 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
             return;
         }
         m->slot_xpa[idx] = page_pa | 1;
-        m->xchained[m->nxchained++] = idx;
+        link_incoming(m, idx, page_pa);
         __atomic_store_n(slot, (uint64_t)(uintptr_t)b->code, __ATOMIC_RELEASE);
         uint32_t *site = hv_bank_can_patch(m, idx, b->code) ? m->slot_site[idx] : NULL;
         int64_t off = site ? b->code - site : 0;
@@ -1012,9 +1103,17 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         pthread_mutex_unlock(&m->tr_mu);
         return;
     }
+    /* Within a page: not to a stale block, or the block it leaves could be
+       taken back (revive) with this exit still leading to old code. */
+    pthread_mutex_lock(&m->tr_mu);
+    if (__atomic_load_n(&b->ram->page_gen[b->pg], __ATOMIC_ACQUIRE) != b->gen) {
+        pthread_mutex_unlock(&m->tr_mu);
+        return;
+    }
     __atomic_store_n(slot, (uint64_t)(uintptr_t)b->code, __ATOMIC_RELEASE);
     if (!hv_bank_can_patch(m, idx, b->code)) {
         m->stats.chained++;
+        pthread_mutex_unlock(&m->tr_mu);
         return;
     }
     /* And the stub's B, when the target is in its range: a direct branch, no load. */
@@ -1034,6 +1133,7 @@ static void chain(HvMachine *m, uint64_t *slot, HvBlock *b) {
         }
     }
     m->stats.chained++;
+    pthread_mutex_unlock(&m->tr_mu);
 }
 
 static int run_loop(HvCpu *cpu, int one);

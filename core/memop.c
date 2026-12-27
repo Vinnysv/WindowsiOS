@@ -465,16 +465,18 @@ static int alignment_fault(HvCpu *cpu, uint64_t va, int write, uint64_t pc) {
 typedef struct {
     void *host;
     uint64_t pa;
+    HvMachine *m; /* RAM found by a walk, which may hold code */
+    HvRam *ram;
+    uint32_t bytes;
 #ifdef HV_WDDM
     HvGpuPin pin;
 #endif
 } RmwTarget;
 
 static inline void release_target(RmwTarget *t) {
+    if (t->m) hv_code_written(t->m, t->ram, t->pa - t->ram->pa, t->bytes); /* same rule as other writes */
 #ifdef HV_WDDM
     if (t->pin.owner) hv_gpu_unpin(&t->pin);
-#else
-    (void)t;
 #endif
 }
 
@@ -509,11 +511,7 @@ static int rmw_target(HvCpu *cpu, uint64_t va, uint32_t bytes, int el, uint64_t 
     }
 #endif
     target->host = hv_phys_ptr(cpu->m, pa, bytes);
-    if (target->host) {
-        /* Same rule as other writes: drop translations made from this page. */
-        uint64_t pg = (pa - ram->pa) >> HV_TLB_PAGE_BITS;
-        if (ram->code_pages[pg]) hv_invalidate_code(cpu->m, pa);
-    }
+    if (target->host) target->m = cpu->m, target->ram = ram, target->bytes = bytes;
     return 0;
 }
 

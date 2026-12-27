@@ -97,8 +97,9 @@ static int init_rest(HvMachine *m) {
     m->slot_cond = calloc(m->max_slots, sizeof *m->slot_cond);
     m->slot_xa = calloc(m->max_slots, sizeof *m->slot_xa);
     m->slot_xpa = calloc(m->max_slots, sizeof *m->slot_xpa);
-    m->xchained = calloc(m->max_slots, sizeof *m->xchained);
-    if (!m->slots || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa || !m->xchained) return -1;
+    m->xnext = calloc(m->max_slots, sizeof *m->xnext);
+    m->slot_next = calloc(m->max_slots, sizeof *m->slot_next);
+    if (!m->slots || !m->slot_site || !m->slot_stub || !m->slot_cond || !m->slot_xa || !m->slot_xpa || !m->xnext || !m->slot_next) return -1;
     pthread_mutex_init(&m->big_mu, NULL);
     pthread_cond_init(&m->big_cv, NULL);
     pthread_mutexattr_t ra;
@@ -296,6 +297,9 @@ void hv_machine_free(HvMachine *m) {
     for (int i = 0; i < m->nram; i++) {
         free(m->ram[i].code_pages);
         free(m->ram[i].page_gen);
+        free(m->ram[i].code_lines);
+        free(m->ram[i].code_writes);
+        free(m->ram[i].xhead);
     }
     free(m->blocks);
     for (int i = 0; i < HV_MAX_CPUS; i++) {
@@ -314,7 +318,8 @@ void hv_machine_free(HvMachine *m) {
     free(m->slot_cond);
     free(m->slot_xa);
     free(m->slot_xpa);
-    free(m->xchained);
+    free(m->xnext);
+    free(m->slot_next);
 }
 
 int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int readonly) {
@@ -332,7 +337,10 @@ int hv_machine_add_ram(HvMachine *m, uint64_t pa, uint64_t size, void *host, int
     if (!m->main_ram || size > m->main_ram->size) m->main_ram = r;
     r->page_gen = calloc(pages, sizeof *r->page_gen);
     r->whint = calloc(pages * HV_MAX_CPUS, sizeof *r->whint);
-    return r->code_pages && r->page_gen && r->whint ? 0 : -1;
+    r->code_lines = calloc(pages, sizeof *r->code_lines);
+    r->code_writes = calloc(pages, sizeof *r->code_writes);
+    r->xhead = calloc(pages, sizeof *r->xhead);
+    return r->code_pages && r->page_gen && r->whint && r->code_lines && r->code_writes && r->xhead ? 0 : -1;
 }
 
 int hv_machine_add_mmio(HvMachine *m, uint64_t pa, uint64_t size, void *opaque,
@@ -355,17 +363,24 @@ uint32_t *hv_smc_counts;
 uint64_t *hv_smc_last;
 uint64_t hv_smc_pages, hv_smc_cpu, hv_smc_dma;
 
-void hv_invalidate_code(HvMachine *m, uint64_t pa) {
-    HvRam *r = hv_ram_lookup(m, pa);
-    if (!r) return;
-    uint64_t pg = (pa - r->pa) >> HV_TLB_PAGE_BITS;
-    if (!r->code_pages[pg]) return;
+static void count_code(HvMachine *m, unsigned what) {
+    hv_perf_add(hv_self && hv_self->pc_state ? hv_self->pc_state->perf : m->perf, what, 1);
+}
+
+/* Drop what was translated from one page. Follow with left_code(), once for
+   any number of pages. */
+static void drop_page(HvMachine *m, HvRam *r, uint64_t pg) {
     /* Blocks remember the generation they were made under; a stale one is
-       retranslated the next time it is looked up. The block running now may
-       finish with the old code, as it would with a real instruction pipeline. */
-    r->code_pages[pg] = 0;
+       checked against the page, or retranslated, the next time it is looked up.
+       The block running now may finish with the old code, as it would with a real
+       instruction pipeline. The generation goes last: a translation that saw the
+       new one marks its lines after they were cleared here. */
+    __atomic_store_n(&r->code_pages[pg], 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&r->code_lines[pg], 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&r->code_writes[pg], 0, __ATOMIC_RELAXED);
     __atomic_add_fetch(&r->page_gen[pg], 1, __ATOMIC_SEQ_CST);
     m->stats.flush_smc++;
+    count_code(m, HV_PERF_CODE_DROPS);
     if (hv_smc_counts && pg < hv_smc_pages) {
         hv_smc_counts[pg]++;
         uint64_t caller = hv_self ? hv_self->pc : 0;
@@ -377,13 +392,11 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
        (whose next chain finds the new translation). Under the translation lock,
        as chaining them is: one that saw the old generation is done by now. */
     pthread_mutex_lock(&m->tr_mu);
-    uint64_t tpa = (r->pa + (pg << HV_TLB_PAGE_BITS)) | 1;
-    for (uint32_t k = 0; k < m->nxchained;) {
-        uint32_t idx = m->xchained[k];
-        if (m->slot_xpa[idx] != tpa) {
-            k++;
-            continue;
-        }
+    uint32_t next = r->xhead[pg];
+    if (next) r->xhead[pg] = 0;
+    while (next) {
+        uint32_t idx = next - 1;
+        next = m->xnext[idx];
         m->slot_xpa[idx] = 0;
         __atomic_store_n(&m->slots[idx], 0, __ATOMIC_RELEASE);
         uint32_t *site = m->slot_site[idx];
@@ -392,9 +405,12 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
             hv_jit_write(&m->jit, site, &insn, 4);
             hv_jit_finish(&m->jit, site, 1);
         }
-        m->xchained[k] = m->xchained[--m->nxchained];
+        m->nxchained--;
     }
     pthread_mutex_unlock(&m->tr_mu);
+}
+
+static void left_code(HvMachine *m) {
     /* The indirect-branch cache may lead into the stale blocks: start it over,
        here at once and on the other CPUs before they next leave a block (their
        cache lookups and chained exits check exit_req first). */
@@ -416,12 +432,52 @@ void hv_invalidate_code(HvMachine *m, uint64_t pa) {
     hv_machine_kick_all(m);
 }
 
+void hv_invalidate_code(HvMachine *m, uint64_t pa) {
+    HvRam *r = hv_ram_lookup(m, pa);
+    if (!r) return;
+    uint64_t pg = (pa - r->pa) >> HV_TLB_PAGE_BITS;
+    if (!__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) return;
+    drop_page(m, r, pg);
+    left_code(m);
+}
+
+uint64_t hv_code_line_mask(uint64_t off, uint64_t len) {
+    uint64_t first = off >> 6, last = (off + len - 1) >> 6;
+    if (last > 63) last = 63;
+    return (~0ull << first) & (~0ull >> (63 - last));
+}
+
+/* A page of code that is written this often without its code changing holds
+   data too: let its writes be fast again until it next runs. */
+enum { CODE_WRITES = 256 };
+
+/* Guest RAM was written. A translation marks its lines and then looks at the
+   code once more, so either it sees this write or this sees its mark. */
+void hv_code_written(HvMachine *m, HvRam *r, uint64_t off, uint64_t len) {
+    if (!len) return;
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    int dropped = 0;
+    for (uint64_t end = off + len; off < end;) {
+        uint64_t pg = off >> HV_TLB_PAGE_BITS, in = off & ((1u << HV_TLB_PAGE_BITS) - 1);
+        uint64_t n = (1u << HV_TLB_PAGE_BITS) - in;
+        if (n > end - off) n = end - off;
+        off += n;
+        if (!__atomic_load_n(&r->code_pages[pg], __ATOMIC_SEQ_CST)) continue;
+        if (!(__atomic_load_n(&r->code_lines[pg], __ATOMIC_SEQ_CST) & hv_code_line_mask(in, n)) &&
+            __atomic_add_fetch(&r->code_writes[pg], 1, __ATOMIC_RELAXED) < CODE_WRITES) {
+            count_code(m, HV_PERF_CODE_SPARED);
+            continue;
+        }
+        drop_page(m, r, pg);
+        dropped = 1;
+    }
+    if (dropped) left_code(m);
+}
+
 void hv_dma_written(HvMachine *m, uint64_t pa, uint64_t len) {
     HvRam *r = hv_ram_lookup(m, pa);
     if (!r || !len || pa + len - r->pa > r->size) return;
-    uint64_t first = (pa - r->pa) >> HV_TLB_PAGE_BITS, last = (pa + len - 1 - r->pa) >> HV_TLB_PAGE_BITS;
-    for (uint64_t pg = first; pg <= last; pg++)
-        if (__atomic_load_n(&r->code_pages[pg], __ATOMIC_ACQUIRE)) hv_invalidate_code(m, r->pa + (pg << HV_TLB_PAGE_BITS));
+    hv_code_written(m, r, pa - r->pa, len);
 }
 
 HvMmio *hv_mmio_lookup(HvMachine *m, uint64_t pa) {
@@ -467,9 +523,6 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
     if (r && pa + len - r->pa <= r->size) {
         if (r->readonly) return 0; /* ROM: writes are ignored */
         uint64_t off = pa - r->pa;
-        uint64_t first = off >> HV_TLB_PAGE_BITS, last = (off + len - 1) >> HV_TLB_PAGE_BITS;
-        for (uint64_t pg = first; pg <= last; pg++)
-            if (r->code_pages[pg]) hv_invalidate_code(m, r->pa + (pg << HV_TLB_PAGE_BITS)); /* a write to code */
         if (m->watch_pa && m->watch_pa - pa < len) {
             uint64_t v = 0;
             memcpy(&v, (const uint8_t *)buf + (m->watch_pa - pa), len - (m->watch_pa - pa) < 8 ? len - (m->watch_pa - pa) : 8);
@@ -478,6 +531,7 @@ int hv_phys_write(HvMachine *m, uint64_t pa, const void *buf, unsigned len) {
                     (unsigned long long)m->access_pc);
         }
         memcpy(r->host + off, buf, len);
+        hv_code_written(m, r, off, len);
         return 0;
     }
 #ifdef HV_WDDM

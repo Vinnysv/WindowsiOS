@@ -9,14 +9,16 @@ from hashlib import sha256
 # translations, wake-up watching and background disk transfers. Keep comparing
 # every benchmark against the original independent build 112 checkout.
 reviewed = {
+    'core/translate.c': 'a3fd57ed7c3206daf9fe790ec63429b6610e5c8bec2e8261c46a006a3c6475a9',
+    'core/leaf_inline.inc': '8377034c9becbd11a7e64c8c4a33edfd505fdc6bb6ce6d2d98b081f40d1d25b2',
     'core/cpu.h': '1bf5f795959a51ceba8ff9665db71de77861bc530351d6ac3d7f9103a14e44ef',
-    'core/machine.h': '65d4a419dd5f4e6ab8552cb975b286c64ca786263df2c68b9645f9d602f8bcd5',
-    'core/machine.c': 'fee2efa533de22bfd6b7e1b5c4c9e3737eb06c23a47ea457f2b19b4cb4936d59',
+    'core/machine.h': '1a913a7a4f328522fa81c39c09f9f3a7151c096b5cb245bb801cf384bb2d1432',
+    'core/machine.c': 'a25a99e7652ddd00c5b01c40f7f1b8dec551bac444732e59ce1ab17fa865eee1',
     'core/memop.h': '3358fda3d0979442bcb4b2b152874f1d06328dba9d54dcd12ca023a2150f2e9d',
-    'core/memop.c': '5c18c64269515c9c6a6b36b781ab5215a1b9ae88bca75c536a113ec1670651e7',
+    'core/memop.c': '9c61ad2b44a8c2e3c2d2c054e3efeb7e95341a096ee2ec5390b7d100a740f719',
     'core/gpu_memory.h': '624f469d40338dd0229f67c3c4e69be737e680f6c74268577e494c29c06a651a',
     'core/mmu.c': 'be7cae32b61de5e9ec61fa53894d151470960c8ff6712d8346cb1934de90b882',
-    'core/dispatch.c': 'f19fd547044c36d6e5f80dc2a2fdee46939d8d4255d772b1810fd2fa42b30cb8',
+    'core/dispatch.c': '90db664b245103a6dd30e7d845949f5a7b26f1c26bc73eb90c56ed55c3683e20',
     'core/exception.c': '5f6ad430fb2207efaa1e1ff54a7434dfe6582c306f6d91b7276a743c10ae9e25',
     'core/mmu.h': '8b2a13965b2925b8b5c1663697e2d3cb328f6234c335da7bd5cdca55caf06511',
     'core/sysreg.c': '5744d75a892691515087ded782406cc64b94d20982723a1023c1055bdec80d88',
