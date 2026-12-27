@@ -116,6 +116,9 @@ void hv3_errors_reset(void);
 // Surfaces shared by Windows processes: ranges, mapped bytes, bytes that would
 // otherwise be mapped again, renderer allocations that had to wait.
 void hv3_shared_stats(uint64_t out[4]);
+/* Shared surfaces between programs: SharedOrderCount in scripts/dxmt_shared_order.inc. */
+enum { H3_ORDER_COUNTS = 9 };
+void hv3_order_stats(uint64_t out[H3_ORDER_COUNTS]);
 #ifdef __cplusplus
 }
 #endif

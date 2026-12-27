@@ -911,6 +911,8 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
     uint64_t addressFree = addressSpan > memory.virtual_size ? addressSpan - memory.virtual_size : 0;
     uint64_t shared[4];
     hv3_shared_stats(shared);
+    uint64_t order[H3_ORDER_COUNTS];
+    hv3_order_stats(order);
     int threadCount = 0;
     thread_act_array_t threads = NULL;
     mach_msg_type_number_t nthreads = 0;
@@ -968,6 +970,23 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         @"perf_io_dma_ticks: %llu\n"
         @"perf_io_errors: %llu\n"
         @"perf_io_commands: %llu\n"
+        @"perf_kernel_local: %llu\n"
+        @"device_waits: %llu\n"
+        @"device_wait_ms: %.1f\n"
+        @"device_wait_longest_ms: %.2f\n"
+        @"cpu_sleeps: %llu\n"
+        @"cpu_wake_ms: %.1f\n"
+        @"cpu_spin_hits: %llu\n"
+        @"cpu_spin_ms: %.1f\n"
+        @"order_ring_waits: %llu\n"
+        @"order_encoder_waits: %llu\n"
+        @"order_wait_ms: %.1f\n"
+        @"order_timeouts: %llu\n"
+        @"order_circles: %llu\n"
+        @"order_gpu_waits: %llu\n"
+        @"order_useful: %llu\n"
+        @"order_late: %llu\n"
+        @"order_longest_ms: %.2f\n"
         @"wfi_idle_pct: %.1f\n"
         @"thermal_state: %ld\n"
         @"low_power_mode: %d\n"
@@ -1059,6 +1078,16 @@ static void unpack_progress_cb(uint64_t done, uint64_t total, void *opaque) {
         perf[HV_PERF_IO_DMA_TICKS],
         perf[HV_PERF_IO_ERRORS],
         perf[HV_PERF_IO_COMMANDS],
+        perf[HV_PERF_KERNEL_LOCAL],
+        perf[HV_PERF_DEV_WAITS],
+        perf[HV_PERF_DEV_WAIT_TICKS] / 24000.0, /* the counter runs at 24 MHz */
+        perf[HV_PERF_DEV_WAIT_LONGEST] / 24000.0,
+        perf[HV_PERF_SLEEPS],
+        perf[HV_PERF_WAKE_TICKS] / 24000.0,
+        perf[HV_PERF_SPIN_HITS],
+        perf[HV_PERF_SPIN_TICKS] / 24000.0,
+        order[0], order[1], order[2] / 1000.0, order[3], order[4], order[5], order[6], order[7],
+        order[8] / 1000.0,
         wfiIdlePct,
         (long)thermalState,
         lowPowerMode,

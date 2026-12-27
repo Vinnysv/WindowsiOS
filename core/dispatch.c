@@ -686,8 +686,12 @@ static int wait_for_interrupt(HvCpu *cpu) {
     park(cpu);
     /* A thread on another CPU often has something for this one microseconds later
        (a pipe, a Mach message: macOS is made of these), and waking a sleeping host
-       thread takes far longer than that: watch for it a little first. HV_WFI_SPIN: microseconds. */
-    int spin_us = hv_knob[HV_K_WFI_SPIN];
+       thread takes far longer than that: watch for it a little first. HV_WFI_SPIN: microseconds.
+       Only as long as this CPU's waits have been that short lately, so an idle
+       one goes straight to sleep. */
+    uint32_t most_us = (uint32_t)hv_knob[HV_K_WFI_SPIN];
+    uint32_t spin_us = p->spin_us < most_us ? p->spin_us : most_us;
+    int slept = 1;
     if (spin_us) {
         static int sleep_ok = -1; /* does the host's WFE come back soon by itself? (see wfe()) */
         if (sleep_ok < 0) {
@@ -696,7 +700,8 @@ static int wait_for_interrupt(HvCpu *cpu) {
             __asm__ volatile("wfe" ::: "memory");
             sleep_ok = mach_absolute_time() - t < 24 * 20;
         }
-        uint64_t until = mach_absolute_time() + (uint64_t)spin_us * 24;
+        uint64_t spin_from = mach_absolute_time(), until = spin_from + (uint64_t)spin_us * 24;
+        if (until > t0 + wait_ticks) until = t0 + wait_ticks; /* the timer is due */
         for (;;) {
             uint32_t v;
             __asm__ volatile("ldaxr %w0, [%1]" : "=r"(v) : "r"(&p->wake_pending) : "memory"); /* a store to it wakes the WFE */
@@ -705,11 +710,24 @@ static int wait_for_interrupt(HvCpu *cpu) {
             else __asm__ volatile("yield" ::: "memory");
         }
         __asm__ volatile("clrex" ::: "memory");
+        hv_perf_add(p->perf, HV_PERF_SPIN_TICKS, mach_absolute_time() - spin_from);
     }
     pthread_mutex_lock(&p->wake_mu);
     if (!p->wake_pending) {
-        struct timespec ts = {(time_t)(wait_ticks / 24000000), (long)(wait_ticks % 24000000) * 1000 / 24};
-        pthread_cond_timedwait_relative_np(&p->wake_cv, &p->wake_mu, &ts);
+        uint64_t spent = mach_absolute_time() - t0, left = spent < wait_ticks ? wait_ticks - spent : 0;
+        struct timespec ts = {(time_t)(left / 24000000), (long)(left % 24000000) * 1000 / 24};
+        if (left) pthread_cond_timedwait_relative_np(&p->wake_cv, &p->wake_mu, &ts);
+        hv_perf_add(p->perf, HV_PERF_SLEEPS, 1);
+        if (p->wake_pending) hv_perf_add(p->perf, HV_PERF_WAKE_TICKS, mach_absolute_time() - p->woken_at);
+    } else {
+        slept = 0;
+        if (spin_us) hv_perf_add(p->perf, HV_PERF_SPIN_HITS, 1);
+    }
+    if (most_us) {
+        uint64_t waited = ((p->wake_pending ? p->woken_at : mach_absolute_time()) - t0) / 24;
+        if ((int64_t)waited < 0) waited = 0;
+        if (waited > most_us) p->spin_us /= 2;
+        else if (slept && p->wake_pending) p->spin_us = p->spin_us < 5 ? 5 : p->spin_us * 2 < most_us ? p->spin_us * 2 : most_us;
     }
     p->wake_pending = 0;
     pthread_mutex_unlock(&p->wake_mu);

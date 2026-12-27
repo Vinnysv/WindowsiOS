@@ -137,11 +137,16 @@ __thread HvCpu *hv_self;
 
 void hv_dev_lock(HvMachine *m) {
     if (pthread_mutex_trylock(&m->dev_mu) == 0) return;
-    uint64_t t0 = m->stats_interval ? mach_absolute_time() : 0;
+    uint64_t t0 = mach_absolute_time();
     pthread_mutex_lock(&m->dev_mu);
+    uint64_t waited = mach_absolute_time() - t0;
+    hv_perf_add(m->perf, HV_PERF_DEV_WAITS, 1);
+    hv_perf_add(m->perf, HV_PERF_DEV_WAIT_TICKS, waited);
+    if (waited > m->perf[HV_PERF_DEV_WAIT_LONGEST])
+        __atomic_store_n(&m->perf[HV_PERF_DEV_WAIT_LONGEST], waited, __ATOMIC_RELAXED);
     if (m->stats_interval) {
         m->stats.dev_waits++;
-        m->stats.dev_wait_ticks += mach_absolute_time() - t0;
+        m->stats.dev_wait_ticks += waited;
     }
 }
 
@@ -267,6 +272,7 @@ void hv_cpu_wake(HvCpu *cpu) {
     if (cpu->m->stats_interval) cpu->m->stats.kick_src[1]++;
     HvPerCpu *p = cpu->pc_state;
     pthread_mutex_lock(&p->wake_mu);
+    if (!p->wake_pending) p->woken_at = mach_absolute_time();
     p->wake_pending = 1;
     pthread_cond_signal(&p->wake_cv);
     pthread_mutex_unlock(&p->wake_mu);

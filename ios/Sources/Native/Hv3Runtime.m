@@ -20,10 +20,17 @@ static Hv3 *owner;
 static void *virgl, *dxmt, *loader, *icd;
 static int has_vulkan;
 static void (*_Atomic shared_stats)(uint64_t [4]);
+static void (*_Atomic order_stats)(uint64_t [H3_ORDER_COUNTS]);
 /* 0 idle. A failed startup retains the last attempted stage: 1 frameworks,
    2 ANGLE, 3 renderer, 4 Neptune. 5 and 6 indicate a live renderer,
    respectively without and with an enumerated Vulkan device. */
 static int runtime_phase;
+
+void hv3_order_stats(uint64_t out[H3_ORDER_COUNTS]) {
+    memset(out, 0, H3_ORDER_COUNTS * sizeof *out);
+    void (*read)(uint64_t [H3_ORDER_COUNTS]) = atomic_load_explicit(&order_stats, memory_order_acquire);
+    if (read) read(out);
+}
 
 void hv3_shared_stats(uint64_t out[4]) {
     memset(out, 0, 4 * sizeof(*out));
@@ -74,6 +81,8 @@ static int load_renderer(Hv3 *g) {
     /* Optional: only this app's own build of the backend counts them. */
     atomic_store_explicit(&shared_stats,
         (void (*)(uint64_t [4]))dlsym(dxmt, "dxmt_shared_stats"), memory_order_release);
+    atomic_store_explicit(&order_stats,
+        (void (*)(uint64_t [H3_ORDER_COUNTS]))dlsym(dxmt, "dxmt_order_stats"), memory_order_release);
 #define LOAD_ENTRY(name) do { \
         g->api.name = (__typeof__(g->api.name))dlsym(virgl, "virgl_renderer_" #name); \
         if (!g->api.name) { \

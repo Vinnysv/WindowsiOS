@@ -262,6 +262,8 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
 #if TARGET_OS_IPHONE
     /* Defer synchronous guest NVMe FLUSH fsyncs on iOS APFS NAND; explicit host checkpoints call hv_disk_sync(). */
     if (!getenv("HV_FLUSH")) hv_knob[HV_K_FLUSH] = 1;
+    /* Waking a sleeping thread costs about this much here. */
+    if (!getenv("HV_WFI_SPIN")) hv_knob[HV_K_WFI_SPIN] = 40;
 #endif
 
     m.log = c->log;
@@ -318,6 +320,8 @@ int hv_winvm_create(const HvWinVmConfig *c, char *err, size_t errlen) {
 
 static void *kicker_thread(void *unused) {
     (void)unused;
+    /* Hardly runs, and late kicks are late devices. */
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #if TARGET_OS_IPHONE
     useconds_t interval = 2500;
 #else
@@ -390,6 +394,8 @@ int hv_winvm_run_cpu0(void) {
 #endif
             fprintf(stderr, "winvm: guest requested PSCI SYSTEM_RESET — rebooting...\n");
             join_secondaries();
+            if (board.nvme0) hv_nvme_quiesce(board.nvme0);
+            if (board.nvme1) hv_nvme_quiesce(board.nvme1);
             /* Reset GIC, ITS, PCIe, and pflash state for warm reboot */
             if (board.gic) {
                 pthread_mutex_lock(&board.gic->mu);
@@ -445,6 +451,9 @@ static void finish_vm(void) {
         kicker_started = 0;
     }
     join_secondaries();
+    if (board.nvme0) hv_nvme_stop(board.nvme0);
+    if (board.nvme1) hv_nvme_stop(board.nvme1);
+    hv_winvm_flush_disks();
     if (net_on) {
         hv_net_detach();
         net_on = 0;

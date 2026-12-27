@@ -8,6 +8,7 @@
    virtio-net device on the CPU thread (hv_net_poll), which may only take them
    when the guest has posted receive buffers. */
 #include "net_slirp.h"
+#include <pthread/qos.h>
 #include "share.h"
 #if TARGET_OS_IPHONE
 #include "gpu_link.h"
@@ -110,6 +111,7 @@ typedef struct V6ConnPair {
 static void *v6_pump_thread(void *arg) {
     V6ConnPair p = *(V6ConnPair *)arg;
     free(arg);
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0); /* or the guest's CPUs go first */
     uint8_t buf[16384];
     struct pollfd fds[2] = {{p.a, POLLIN, 0}, {p.b, POLLIN, 0}};
     while (poll(fds, 2, 120000) > 0) {
@@ -348,6 +350,7 @@ static const SlirpCb callbacks = {
 
 static void *net_thread(void *unused) {
     (void)unused;
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0); /* or the guest's CPUs go first */
     while (!atomic_load(&stopping)) {
         uint32_t timeout = 1000;
         int64_t now = now_ms();

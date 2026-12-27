@@ -14,7 +14,9 @@ enum {
     HV_PERF_WALKS, HV_PERF_REFILLS, HV_PERF_SWITCHES, HV_PERF_RESTORED,
     HV_PERF_COMPACT, HV_PERF_IO_READ_BYTES, HV_PERF_IO_WRITE_BYTES,
     HV_PERF_IO_DIRECT_BYTES, HV_PERF_IO_HOST_TICKS, HV_PERF_IO_DMA_TICKS,
-    HV_PERF_IO_ERRORS, HV_PERF_IO_COMMANDS, HV_PERF_KERNEL_LOCAL, HV_PERF_COUNT
+    HV_PERF_IO_ERRORS, HV_PERF_IO_COMMANDS, HV_PERF_KERNEL_LOCAL,
+    HV_PERF_DEV_WAITS, HV_PERF_DEV_WAIT_TICKS, HV_PERF_DEV_WAIT_LONGEST,
+    HV_PERF_SLEEPS, HV_PERF_WAKE_TICKS, HV_PERF_SPIN_HITS, HV_PERF_SPIN_TICKS, HV_PERF_COUNT
 };
 
 static inline void hv_perf_add(uint64_t *p, unsigned k, uint64_t n) {
@@ -193,6 +195,8 @@ typedef struct HvPerCpu {
     pthread_mutex_t wake_mu;
     pthread_cond_t wake_cv;
     int wake_pending;
+    uint64_t woken_at;           /* when it was set, for the counters */
+    uint32_t spin_us;            /* how long this CPU's next WFI watches before it sleeps */
     /* Work other CPUs ask of this one (only the owner may touch its TLB and
        branch cache while it runs). Posting bumps req_seq; the owner does the
        work at its next dispatcher entry and publishes ack_seq. */
