@@ -19,6 +19,8 @@ mapping=()
 if [[ ${REFERENCE_ONLY:-0} != 1 ]]; then
     flags+=(-DHV_WDDM=1)
     mapping=(devices/gpu3d_aperture.c)
+else
+    flags+=(-DREFERENCE_ENGINE=1)
 fi
 for file in core/{classify,operands,translate,mmu,memop,exception,sysreg,machine}.c "${mapping[@]}" "$b/dispatch.c" tests/arm64/region.c "$b/enter.S" "$b/harness.S"; do
     opts=()

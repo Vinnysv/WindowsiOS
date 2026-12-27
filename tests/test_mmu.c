@@ -231,6 +231,8 @@ static void want(const char *what, int got, int expected) {
         failures++;
     }
 }
+
+#ifndef REFERENCE_ENGINE /* those drop all kernel translations */
 static void kernel_switches(HvMachine *m, HvCpu *cpu) {
     hv_cpu_reset(cpu, m);
     pt_next = 0;
@@ -318,6 +320,7 @@ static void kernel_switches(HvMachine *m, HvCpu *cpu) {
     want("non-global page after a full log", kernel_cached(cpu, KDATA), 0);
     check_kernel(cpu, "after a full log", KLOCAL, 2, *host(data[1]), *host(shared));
 }
+#endif
 
 int main(void) {
     static HvMachine m;
@@ -626,7 +629,9 @@ int main(void) {
     }
 
     translated_loads(&m, &cpu);
+#ifndef REFERENCE_ENGINE
     kernel_switches(&m, &cpu);
+#endif
     printf("%d checks, %d failures\n", checks, failures);
     return failures != 0;
 }
