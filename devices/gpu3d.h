@@ -52,6 +52,7 @@ typedef struct Hv3 {
     uint64_t commands,submits,errors;
     uint32_t last_error;
     void (*notify_ready)(HvMachine *);
+    void (*notify_owner)(HvVirtio *); /* instead of it, when the queue has its own thread */
     uint8_t *scanout_scratch;
     size_t scanout_capacity;
 } Hv3;
@@ -99,6 +100,7 @@ void hv3_fences_close(Hv3 *g);
 // 1 deferred, 0 immediate, -1 failed. Deferred completion takes a copy.
 int hv3_defer(Hv3 *g,const HvVirtqElem *elem,const Hv3Header *reply);
 void hv3_poll(Hv3 *g);
+unsigned hv3_retire(Hv3 *g); // the same without the interrupt: how many completed
 void hv3_fence(void *cookie,uint32_t token);
 void hv3_context_fence(void *cookie,uint32_t ctx,uint32_t ring,uint64_t token);
 void hv3_clear_scanout(Hv3 *g);

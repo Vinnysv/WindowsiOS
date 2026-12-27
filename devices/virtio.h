@@ -7,7 +7,7 @@
 
 /* virtio 1.x over PCI (modern only, as vmapple sets disable-legacy), split
    virtqueues, INTx or optional MSI-X. Requests are handled synchronously when the
-   driver notifies. */
+   driver notifies, unless the device has a thread for them (virtio_gpu.c). */
 #define HV_VIRTQ_MAX 4
 #define HV_VIRTQ_MAX_SIZE 1024
 #define HV_VIRTQ_DEFAULT_SEGS 128
@@ -54,6 +54,9 @@ typedef struct HvVirtio {
     void (*notify)(struct HvVirtio *v, int q);
     void (*config_write)(struct HvVirtio *v, uint32_t off, uint64_t val, unsigned size);
     void (*on_reset)(struct HvVirtio *v);
+    /* A device that works on its queues without the device lock: 1 before their
+       state changes, 0 after. Nests. */
+    void (*exclusive)(struct HvVirtio *v, int on);
     void *dev;
 } HvVirtio;
 

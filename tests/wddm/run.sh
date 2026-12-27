@@ -11,6 +11,9 @@ if [[ ${SANITIZE:-0} == 1 ]]; then cc+=(-fsanitize=address,undefined -fno-saniti
 "${cc[@]}" tests/wddm/fences.c devices/virtio.c devices/gpu3d_fences.c -o "$b/fences"
 "${cc[@]}" tests/wddm/resources.c devices/gpu3d_{resources,blobs,transfer}.c -o "$b/resources"
 "${cc[@]}" tests/wddm/device.c devices/gpu3d_*.c devices/{virtio_gpu,virtio,pcie,fb_display}.c -o "$b/device"
+thread=(tests/wddm/device_thread.c devices/gpu3d_*.c devices/{virtio_gpu,virtio,pcie,fb_display}.c)
+"${cc[@]}" "${thread[@]}" -o "$b/device_thread"
+"${cc[@]/-fsanitize=address,undefined/-fsanitize=thread}" "${thread[@]}" -o "$b/device_thread_races"
 "${cc[@]}" -x c tests/wddm/presentation.c ios/Sources/Native/GpuStats.m -o "$b/presentation"
 cxx=(clang++ -std=c++20 -g -O1 -pthread)
 if [[ ${SANITIZE:-0} == 1 ]]; then cxx+=(-fsanitize=address,undefined -fno-sanitize-recover=all); fi
@@ -24,7 +27,7 @@ sed 's/fcntl(d->fd, F_BARRIERFSYNC)/fsync(d->fd)/' host/disk.c > "$b/disk.c"
 disk=(tests/wddm/disk_queues.c devices/nvme.c devices/pcie.c "$b/disk.c")
 "${cc[@]}" "${disk[@]}" -o "$b/disk_queues"
 "${cc[@]/-fsanitize=address,undefined/-fsanitize=thread}" "${disk[@]}" -o "$b/disk_queues_threads"
-for suite in protocol pci aperture resources fences device presentation frame_queue shared_map shared_map_threads shared_order shared_order_threads disk_queues disk_queues_threads; do
+for suite in protocol pci aperture resources fences device device_thread device_thread_races presentation frame_queue shared_map shared_map_threads shared_order shared_order_threads disk_queues disk_queues_threads; do
     echo "== $suite"
     # The thread sanitizer needs a fixed address layout.
     timeout 60 setarch "$(uname -m)" -R "$b/$suite"

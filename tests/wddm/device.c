@@ -8,7 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-static int checks;
+static _Atomic int checks;
 #define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr,"device:%d: %s\n",__LINE__,#x); exit(1); } } while (0)
 enum { RAM=65536, DESC=256, AVAIL=512, USED=768, BODY=1024, RESPONSE=4096, QSIZE=8 };
 static const uint64_t aperture = 0x8000000000ull;
@@ -24,6 +24,10 @@ static uint64_t ticket;
 static uint16_t next;
 static int notified;
 static void wake_owner(HvMachine *m) { CHECK(m==&vm); ++notified; }
+static pthread_mutex_t device_lock = PTHREAD_MUTEX_INITIALIZER;
+static int device_locked;
+void hv_dev_lock(HvMachine *m) { CHECK(m==&vm && !pthread_mutex_lock(&device_lock)); device_locked=1; }
+void hv_dev_unlock(HvMachine *m) { CHECK(m==&vm && device_locked); device_locked=0; pthread_mutex_unlock(&device_lock); }
 
 void *hv_phys_ptr(HvMachine *m, uint64_t pa, uint64_t n) {
     CHECK(m == &vm);
@@ -180,6 +184,7 @@ int main(void) {
     vm.main_ram=&vm.ram[0];vm.nram=1;vm.ram[0]=(HvRam){.host=mem,.size=sizeof mem};
     CHECK(!pthread_mutex_init(&fb.mu,NULL));
     unsetenv("HV_WINDOWS_3D");
+    setenv("HV_GPU_THREAD","0",1); /* device_thread.c has the other way */
     setenv("HV_WINDOWS_3D_HZ","120",1);
     attach();CHECK(!attempts && !hv_virtio_gpu_status(v) && bus.dev[0]==&v->pci);
     CHECK(read_bar(4)==2 && read_bar(0x200c)==0 && !v->pci.bar_size[2]);
@@ -263,6 +268,6 @@ int main(void) {
     fail_bind=0;close_device();
     CHECK(attempts==5 && closed==4);
     pthread_mutex_destroy(&fb.mu);
-    printf("WDDM device: %d checks (mock renderer), 2D fallback, PCI, capsets, blobs, fences and reset passed\n",checks);
+    printf("WDDM device: %d checks (mock renderer), 2D fallback, PCI, capsets, blobs, fences and reset passed\n",(int)checks);
     return 0;
 }

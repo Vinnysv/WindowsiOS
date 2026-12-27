@@ -36,7 +36,7 @@ fail:
     return NULL;
 }
 
-/* The device lock serializes reset against command submission. Revoke CPU
+/* The queue's lock serializes reset against command submission. Revoke CPU
    access before dropping the renderer's mappings. Even a failed EGL bind
    must disconnect every aperture page. Keep the map metadata in that case
    for the final shutdown attempt. */

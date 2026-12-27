@@ -396,6 +396,7 @@ int hv_winvm_run_cpu0(void) {
             join_secondaries();
             if (board.nvme0) hv_nvme_quiesce(board.nvme0);
             if (board.nvme1) hv_nvme_quiesce(board.nvme1);
+            if (board.gpu) hv_virtio_reset(board.gpu); /* before the GIC: its thread may be raising an interrupt */
             /* Reset GIC, ITS, PCIe, and pflash state for warm reboot */
             if (board.gic) {
                 pthread_mutex_lock(&board.gic->mu);
@@ -415,7 +416,6 @@ int hv_winvm_run_cpu0(void) {
                 pthread_mutex_unlock(&board.gic->mu);
             }
             hv_gicv3_its_reset(board.its);
-            if (board.gpu) hv_virtio_reset(board.gpu);
             hv_pcie_reset(board.pcie);
             if (board.flash1) {
                 board.flash1->cmd = 0xff;

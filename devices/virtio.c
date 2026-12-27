@@ -35,7 +35,12 @@ static void add_cap(HvVirtio *v, uint8_t at, uint8_t next, uint8_t type, uint32_
     }
 }
 
+static void exclusive(HvVirtio *v, int on) {
+    if (v->exclusive) v->exclusive(v, on);
+}
+
 void hv_virtio_reset(HvVirtio *v) {
+    exclusive(v, 1);
     v->driver_features = 0;
     v->dfsel = v->gfsel = 0;
     v->status = 0;
@@ -46,6 +51,7 @@ void hv_virtio_reset(HvVirtio *v) {
         v->q[i] = (HvVirtq){.size = HV_VIRTQ_MAX_SIZE, .msix_vector = UINT16_MAX};
     hv_pci_set_intx(&v->pci, 0);
     if (v->on_reset) v->on_reset(v);
+    exclusive(v, 0);
 }
 
 static uint64_t common_read(HvVirtio *v, uint64_t off) {
@@ -142,7 +148,9 @@ static void bar_write(HvPciDev *d, int bar, uint64_t off, uint64_t val, unsigned
     HvVirtio *v = d->opaque;
     if (bar != BAR) return;
     if (off < ISR) {
+        exclusive(v, 1);
         common_write(v, off, val, size);
+        exclusive(v, 0);
     } else if (off >= DEVICE && off < NOTIFY) {
         if (v->config_write) v->config_write(v, (uint32_t)(off - DEVICE), val, size);
     } else if (off >= NOTIFY) {

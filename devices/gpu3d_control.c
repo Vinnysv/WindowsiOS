@@ -29,10 +29,10 @@ static Handler handler_for(uint32_t op) {
     }
 }
 
-/* dev_mu serializes command processing. The descriptor chain is already
+/* The queue's owner runs one command at a time. The descriptor chain is already
    popped, but Windows can change its backing while the renderer is running.
    Operate on one aligned copy, including any scatter/gather command tail. */
-/* One VM runs at a time and dev_mu serializes its requests. The status writer
+/* One VM runs at a time, and its requests one after another. The status writer
    only reads, so a count may trail by one. */
 static uint32_t error_kind[H3_ERROR_KINDS], error_count[H3_ERROR_KINDS];
 

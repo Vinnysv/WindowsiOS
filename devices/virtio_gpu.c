@@ -5,6 +5,11 @@
 #include <string.h>
 
 #if HV_WDDM
+#include <mach/mach_time.h>
+#include <pthread.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 #include "gpu3d.h"
 #endif
 
@@ -76,6 +81,19 @@ typedef struct HvGpu {
     unsigned preferred_hz;
 #if HV_WDDM
     Hv3 *renderer;
+    /* 3D commands can take many milliseconds. Run where the driver rings the
+       doorbell, they held the lock that input and every other device need, and
+       the CPU that rang it. They have a thread instead.
+       mu covers both queues, all of the above and the renderer. Taken after
+       dev_mu when both are, so the thread never waits for dev_mu with it. */
+    int threaded;
+    pthread_t thread;
+    pthread_mutex_t mu;
+    pthread_mutex_t work_mu; /* innermost: renderer callbacks take it */
+    pthread_cond_t work_cv;
+    unsigned work;           /* GPU_WORK_* */
+    int polled;              /* fences are out that only asking the renderer completes */
+    uint32_t epoch;          /* resets: an interrupt for before one is not raised after it */
 #endif
     /* The diagnostics thread never follows a renderer pointer during shutdown. */
     int status;
@@ -117,8 +135,38 @@ static int uses_3d(const HvGpu *gpu) {
 }
 #endif
 
+#if HV_WDDM
+enum { GPU_WORK_QUEUES = 3, GPU_WORK_RETIRE = 4, GPU_WORK_STOP = 8 };
+
+static void post_work(HvGpu *gpu, unsigned what) {
+    pthread_mutex_lock(&gpu->work_mu);
+    unsigned before = gpu->work;
+    gpu->work = before | what;
+    if (!before) pthread_cond_signal(&gpu->work_cv);
+    pthread_mutex_unlock(&gpu->work_mu);
+}
+
+static void fence_ready(HvVirtio *v) { post_work(v->dev, GPU_WORK_RETIRE); }
+
+static void gpu_exclusive(HvVirtio *v, int on) {
+    HvGpu *gpu = v->dev;
+    if (on) pthread_mutex_lock(&gpu->mu);
+    else pthread_mutex_unlock(&gpu->mu);
+}
+
+static unsigned retire_fences(HvGpu *gpu) {
+    if (!uses_3d(gpu) || !hv3_fences_pending(gpu->renderer)) return 0;
+    int need_egl = !hv3_async_only(gpu->renderer);
+    if (need_egl && hv3_egl_bind(gpu->renderer) != 0) return 0;
+    unsigned completed = hv3_retire(gpu->renderer);
+    if (need_egl) hv3_egl_unbind(gpu->renderer);
+    publish_stats(gpu);
+    return completed;
+}
+#endif
+
 // One connector. The UIKit thread publishes only a size. Device changes
-// and the configuration IRQ run on the queue owner with dev_mu held.
+// and the configuration IRQ run on CPU0 with dev_mu held.
 static uint32_t desired_mode;
 uint32_t hv_virtio_gpu_output(void) { return __atomic_load_n(&desired_mode,__ATOMIC_ACQUIRE); }
 static uint32_t resend_output;
@@ -146,13 +194,26 @@ static void clear_display_event(HvVirtio *v,uint32_t off,uint64_t val,unsigned s
 void hv_virtio_gpu_poll(HvVirtio *v) {
 #if HV_WDDM
     HvGpu *gpu = v ? v->dev : NULL;
-    if (gpu && gpu->renderer && gpu->status>0) {
+    if (!gpu) return;
+    if (!gpu->threaded) {
+        if (retire_fences(gpu)) hv_virtio_queue_interrupt(v, 0);
+    } else if (__atomic_load_n(&gpu->polled, __ATOMIC_RELAXED)) {
+        post_work(gpu, GPU_WORK_RETIRE);
+    }
+    if (gpu->renderer && gpu->status>0) {
         uint32_t next=__atomic_load_n(&desired_mode,__ATOMIC_ACQUIRE);
-        int resend=(v->status&4) && __atomic_load_n(&resend_output,__ATOMIC_ACQUIRE) &&
-                   __atomic_exchange_n(&resend_output,0,__ATOMIC_ACQ_REL);
-        if (next!=gpu->mode || (next && resend)) {
+        int resend=(v->status&4) && __atomic_load_n(&resend_output,__ATOMIC_ACQUIRE);
+        if (resend && !next && !gpu->mode) {
+            __atomic_store_n(&resend_output,0,__ATOMIC_RELEASE); /* no screen to announce */
+            resend=0;
+        }
+        if (next!=gpu->mode || resend) {
+            /* A command is running: input is not to wait for it. Next tick. */
+            if (pthread_mutex_trylock(&gpu->mu)) return;
+            if (resend) __atomic_store_n(&resend_output,0,__ATOMIC_RELEASE);
             gpu->mode=next;
             make_edid(gpu->edid,gpu->preferred_hz,next);
+            pthread_mutex_unlock(&gpu->mu);
             ++v->config_gen;
             if (v->status & 4) {
                 __atomic_add_fetch(&mode_events,1,__ATOMIC_RELAXED);
@@ -162,12 +223,6 @@ void hv_virtio_gpu_poll(HvVirtio *v) {
             }
         }
     }
-    if (!gpu || !uses_3d(gpu) || !hv3_fences_pending(gpu->renderer)) return;
-    int need_egl = !hv3_async_only(gpu->renderer);
-    if (need_egl && hv3_egl_bind(gpu->renderer) != 0) return;
-    hv3_poll(gpu->renderer);
-    if (need_egl) hv3_egl_unbind(gpu->renderer);
-    publish_stats(gpu);
 #else
     (void)v;
 #endif
@@ -176,7 +231,13 @@ void hv_virtio_gpu_poll(HvVirtio *v) {
 void hv_virtio_gpu_stop(HvVirtio *v) {
 #if HV_WDDM
     HvGpu *gpu = v ? v->dev : NULL;
-    if (!gpu || !gpu->renderer) return;
+    if (!gpu) return;
+    if (gpu->threaded) {
+        post_work(gpu, GPU_WORK_STOP);
+        pthread_join(gpu->thread, NULL);
+        gpu->threaded = 0;
+    }
+    if (!gpu->renderer) return;
     Hv3 *renderer = gpu->renderer;
     publish_stats(gpu);
     gpu->renderer = NULL;
@@ -274,6 +335,7 @@ static void free_resource(HvGpu *gpu, GpuResource *res) {
 static void gpu_reset(HvVirtio *v) {
     HvGpu *gpu = v->dev;
 #if HV_WDDM
+    __atomic_add_fetch(&gpu->epoch, 1, __ATOMIC_RELEASE);
     if (gpu->renderer && gpu->renderer->ncaps) {
         hv3_reset(gpu->renderer);
         if (!gpu->renderer->ncaps) __atomic_store_n(&gpu->status, -1, __ATOMIC_RELEASE);
@@ -567,22 +629,116 @@ static void gpu_cursor(HvVirtio *v, const HvVirtqElem *elem) {
     }
 }
 
-static void gpu_notify(HvVirtio *v, int queue) {
+/* Run what the driver has queued, up to a point: 1 if there may be more.
+   *completed counts the answers it can be told about. */
+static int run_queue(HvVirtio *v, int queue, uint64_t until, unsigned *completed) {
     HvVirtqElem elem;
-    unsigned completed = 0;
+    int more = 1;
     for (unsigned taken = 0; taken < v->q[queue].size; ++taken) {
+#if HV_WDDM
+        if (until && taken && mach_absolute_time() >= until) goto out;
+#endif
         int result = hv_virtq_pop(v, queue, &elem);
         if (!result) break;
         int written = result > 0 && queue == 0 ? gpu_control(v, &elem) : 0;
-        if (written < 0) continue; /* fence owns this descriptor until hv3_poll */
+        if (written < 0) continue; /* fence owns this descriptor until it retires */
         if (result > 0 && queue == 1) gpu_cursor(v, &elem);
         hv_virtq_push(v, queue, &elem, written);
-        completed++;
+        ++*completed;
     }
+    more = 0;
 #if HV_WDDM
+out:;
     HvGpu *gpu = v->dev;
     if (gpu->renderer) publish_stats(gpu);
 #endif
+    return more;
+}
+
+#if HV_WDDM
+/* One turn of the thread: a few commands and the fences that are done, then
+   the interrupt for them. Returns the queues that may hold more. */
+static unsigned gpu_turn(HvGpu *gpu, unsigned work) {
+    HvVirtio *v = &gpu->virtio;
+    unsigned completed[2] = {0}, more = 0;
+    static uint64_t turn; /* half a millisecond: answers do not wait for much after them */
+    if (!turn) {
+        mach_timebase_info_data_t tb;
+        mach_timebase_info(&tb);
+        turn = 500000ull * tb.denom / tb.numer;
+    }
+    pthread_mutex_lock(&gpu->mu);
+    uint32_t epoch = __atomic_load_n(&gpu->epoch, __ATOMIC_RELAXED);
+    uint64_t t0 = mach_absolute_time();
+    if (work & GPU_WORK_RETIRE) completed[0] += retire_fences(gpu);
+    for (int q = 0; q < 2; q++) {
+        if (!(work >> q & 1) || !v->q[q].enabled || !(v->status & 4)) continue;
+        if (run_queue(v, q, t0 + turn, &completed[q])) more |= 1u << q;
+    }
+    __atomic_store_n(&gpu->polled, uses_3d(gpu) && hv3_fences_pending(gpu->renderer) &&
+                                       !hv3_async_only(gpu->renderer), __ATOMIC_RELAXED);
+    uint64_t took = mach_absolute_time() - t0, *perf = v->m->perf;
+    hv_perf_add(perf, HV_PERF_GPU_BATCHES, 1);
+    hv_perf_add(perf, HV_PERF_GPU_TICKS, took);
+    if (took > __atomic_load_n(&perf[HV_PERF_GPU_LONGEST], __ATOMIC_RELAXED))
+        __atomic_store_n(&perf[HV_PERF_GPU_LONGEST], took, __ATOMIC_RELAXED);
+    pthread_mutex_unlock(&gpu->mu);
+    if (completed[0] || completed[1]) {
+        hv_dev_lock(v->m);
+        if (epoch == __atomic_load_n(&gpu->epoch, __ATOMIC_ACQUIRE))
+            for (int q = 0; q < 2; q++)
+                if (completed[q]) hv_virtio_queue_interrupt(v, q);
+        hv_dev_unlock(v->m);
+    }
+    return more;
+}
+
+static void *gpu_thread(void *arg) {
+    HvGpu *gpu = arg;
+#ifdef __APPLE__
+    pthread_setname_np("GPU commands");
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
+    unsigned more = 0;
+    for (;;) {
+        pthread_mutex_lock(&gpu->work_mu);
+        while (!gpu->work && !more) pthread_cond_wait(&gpu->work_cv, &gpu->work_mu);
+        unsigned work = gpu->work | more;
+        gpu->work = 0;
+        pthread_mutex_unlock(&gpu->work_mu);
+        if (work & GPU_WORK_STOP) return NULL;
+        more = gpu_turn(gpu, work);
+    }
+}
+
+/* HV_GPU_THREAD=0: commands run where the driver rings the doorbell. */
+static void start_thread(HvGpu *gpu) {
+    const char *on = getenv("HV_GPU_THREAD");
+    if (on && !atoi(on)) return;
+    gpu->threaded = 1;
+    gpu->renderer->notify_owner = fence_ready;
+    gpu->virtio.exclusive = gpu_exclusive;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 8u << 20); /* as the CPU threads, where the renderer ran before */
+    int failed = pthread_create(&gpu->thread, &attr, gpu_thread, gpu);
+    pthread_attr_destroy(&attr);
+    if (!failed) return;
+    gpu->threaded = 0;
+    gpu->renderer->notify_owner = NULL;
+}
+#endif
+
+static void gpu_notify(HvVirtio *v, int queue) {
+#if HV_WDDM
+    HvGpu *gpu = v->dev;
+    if (gpu->threaded) {
+        post_work(gpu, 1u << queue);
+        return;
+    }
+#endif
+    unsigned completed = 0;
+    run_queue(v, queue, 0, &completed);
     if (completed) hv_virtio_queue_interrupt(v, queue);
 }
 
@@ -590,6 +746,15 @@ HvVirtio *hv_virtio_gpu_create(HvMachine *m, HvPcie *bus, HvFbDisplay *display) 
     HvGpu *gpu = calloc(1, sizeof *gpu);
     if (!gpu) return NULL;
     HvVirtio *virtio = &gpu->virtio;
+#if HV_WDDM
+    pthread_mutexattr_t nests;
+    pthread_mutexattr_init(&nests);
+    pthread_mutexattr_settype(&nests, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(&gpu->mu, &nests);
+    pthread_mutexattr_destroy(&nests);
+    pthread_mutex_init(&gpu->work_mu, NULL);
+    pthread_cond_init(&gpu->work_cv, NULL);
+#endif
     hv_virtio_init(virtio, m, 16, 0x038000, 2, GPU_FEATURE_EDID);
     hv_virtio_enable_msix(virtio);
     virtio->dev = gpu;
@@ -641,5 +806,8 @@ HvVirtio *hv_virtio_gpu_create(HvMachine *m, HvPcie *bus, HvFbDisplay *display) 
         free(gpu);
         return NULL;
     }
+#if HV_WDDM
+    if (gpu->renderer) start_thread(gpu);
+#endif
     return virtio;
 }

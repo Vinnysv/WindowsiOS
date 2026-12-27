@@ -9,7 +9,7 @@ enum { FENCE = 1, RING_IDX = 2, RINGS = 64 };
 
 /* Each successful deferred response is exactly one header. Snapshot only the
    bytes needed for that response, including arbitrarily split descriptors.
-   The device lock serializes queue access. Callback threads can only mark
+   The queue's owner serializes queue access. Callback threads can only mark
    tickets ready, never write guest memory or touch the interrupt controller. */
 typedef struct Pending {
     struct Pending *next;
@@ -41,7 +41,8 @@ int hv3_fences_init(Hv3 *g) {
     return 0;
 }
 
-/* Only the queue owner modifies the list. The poll caller holds dev_mu. */
+/* Only the queue owner modifies the list: the GPU thread, or without one
+   whoever holds dev_mu. */
 int hv3_fences_pending(Hv3 *g) {
     Fences *f = g ? g->fences : NULL;
     return f && f->first;
@@ -110,7 +111,9 @@ void hv3_context_fence(void *cookie, uint32_t ctx, uint32_t ring, uint64_t token
         }
     }
     pthread_mutex_unlock(&f->lock);
-    if (wake) g->notify_ready(g->v->m);
+    if (!wake) return;
+    if (g->notify_owner) g->notify_owner(g->v);
+    else g->notify_ready(g->v->m);
 }
 
 void hv3_cancel_context(Hv3 *g, uint32_t ctx) {
@@ -205,8 +208,8 @@ int hv3_defer(Hv3 *g, const HvVirtqElem *elem, const Hv3Header *reply) {
     return -1;
 }
 
-void hv3_poll(Hv3 *g) {
-    if (!hv3_fences_pending(g)) return;
+unsigned hv3_retire(Hv3 *g) {
+    if (!hv3_fences_pending(g)) return 0;
     Fences *f = g->fences;
     HvVirtio *v = g->v;
     HvVirtq *q = &v->q[0];
@@ -236,5 +239,9 @@ void hv3_poll(Hv3 *g) {
         p = prev ? prev->next : f->first;
     }
     pthread_mutex_unlock(&f->lock);
-    if (completed) hv_virtio_queue_interrupt(v, 0);
+    return completed;
+}
+
+void hv3_poll(Hv3 *g) {
+    if (hv3_retire(g)) hv_virtio_queue_interrupt(g->v, 0);
 }
